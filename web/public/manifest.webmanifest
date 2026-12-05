@@ -1,0 +1,19 @@
+{
+  "name": "HANGER — パーソナルワードローブ管理",
+  "short_name": "HANGER",
+  "description": "Google Sheets と Google Drive を活用した個人向けワードローブ・衣替え管理 PWA",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f8fafd",
+  "theme_color": "#ffffff",
+  "lang": "ja",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
