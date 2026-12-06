@@ -74,7 +74,10 @@ export type GasAction =
   | 'delete_location'
   | 'upsert_outfit'
   | 'delete_outfit'
-  | 'upload_image';
+  | 'upload_image'
+  | 'analyze_image'
+  | 'list_inbox'
+  | 'import_inbox_file';
 
 export type GasErrorCode =
   | 'UNAUTHORIZED'
@@ -82,6 +85,7 @@ export type GasErrorCode =
   | 'BAD_REQUEST'
   | 'NOT_FOUND'
   | 'LOCK_TIMEOUT'
+  | 'AI_ERROR'
   | 'INTERNAL_ERROR';
 
 export interface GasRequest<TPayload = Record<string, unknown>> {
@@ -128,6 +132,7 @@ export interface PingData {
   sheets: PingSheetsStatus;
   folders_configured: PingFoldersStatus;
   gemini_configured?: boolean;
+  gemini_tag_model?: string;
   server_time?: string;
 }
 
@@ -240,3 +245,60 @@ export interface UploadImageData {
   url: string;
   target: UploadTarget;
 }
+
+// --- Step 2: Gemini AI Auto-Tagging & Drive Inbox Batch Import ---
+
+export type AnalyzeImagePayload =
+  | {
+      base64_data: string;
+      mime_type: string;
+      file_id?: undefined;
+    }
+  | {
+      file_id: string;
+      base64_data?: undefined;
+      mime_type?: undefined;
+    };
+
+export interface ClothingAiSuggestion {
+  name: string;
+  category: string;
+  sub_category: string;
+  colors: string[];
+  seasons: string[];
+  material_memo: string;
+  confidence_note: string;
+}
+
+export interface AnalyzeImageData extends ClothingAiSuggestion {
+  model: string;
+}
+
+export interface InboxFile {
+  file_id: string;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  updated_at: string;
+  thumb_url: string;
+}
+
+export type ListInboxPayload = Record<string, never>;
+
+export interface ListInboxData {
+  files: InboxFile[];
+}
+
+export interface ImportInboxFilePayload {
+  file_id: string;
+  thumb_base64?: string;
+  thumb_mime_type?: string;
+  thumb_filename?: string;
+}
+
+export interface ImportInboxFileData {
+  image_file_id: string;
+  thumb_file_id: string;
+  thumb_url: string;
+}
+

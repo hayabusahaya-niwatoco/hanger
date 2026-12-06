@@ -1,4 +1,4 @@
-# HANGER 共通仕様書 (Step 0)
+# HANGER 共通仕様書 (Step 0 - Step 2)
 
 本書は個人向けワードローブ管理アプリ **HANGER** のバックエンド（Google Sheets / Google Drive / Google Apps Script）とクライアント（PWA `web/` および将来追加される Android アプリ `android/`）が共有するデータベーススキーマおよび JSON Web API 契約を定義します。
 
@@ -145,10 +145,11 @@ https://lh3.googleusercontent.com/d/{fileId}=w600
 | `error.code` | 発生条件 |
 | :--- | :--- |
 | `UNAUTHORIZED` | `passcode` が未指定、または `API_PASSCODE` と一致しない |
-| `CONFIG_ERROR` | GAS 側の必須スクリプトプロパティ（`API_PASSCODE` や対象フォルダ ID）が未設定 |
-| `BAD_REQUEST` | JSON パース失敗、未知の `action`、必須項目不足、列挙値（`storage_type` 等）の不正 |
-| `NOT_FOUND` | 指定された UUID (`id`) のレコードや対象シートが存在しない |
+| `CONFIG_ERROR` | GAS 側の必須スクリプトプロパティ（`API_PASSCODE`, 対象フォルダ ID, `GEMINI_API_KEY` 等）が未設定または形式不正 |
+| `BAD_REQUEST` | JSON パース失敗、未知の `action`、必須項目不足、列挙値（`storage_type` 等）や取り込み状態の不正 |
+| `NOT_FOUND` | 指定された UUID (`id`) のレコードや Drive ファイル・対象シートが存在しない |
 | `LOCK_TIMEOUT` | `LockService.getScriptLock()` の待機タイムアウト（10 秒超過） |
+| `AI_ERROR` | Gemini REST API との通信エラー、クォータ超過、または応答生成エラー |
 | `INTERNAL_ERROR` | Drive / Spreadsheet 操作中の予期しない例外 |
 
 > **クライアント実装上の注意（HTML レスポンス検知）**:
@@ -168,7 +169,7 @@ https://lh3.googleusercontent.com/d/{fileId}=w600
   "data": {
     "status": "alive",
     "service": "hanger-gas-api",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "server_time": "2026-12-05T14:30:00.000Z"
   },
   "server_time": "2026-12-05T14:30:00.000Z"
@@ -193,7 +194,8 @@ https://lh3.googleusercontent.com/d/{fileId}=w600
     "thumb": true,
     "inbox": true
   },
-  "gemini_configured": false,
+  "gemini_configured": true,
+  "gemini_tag_model": "gemini-2.5-flash",
   "server_time": "2026-12-05T14:30:00.000Z"
 }
 ```
@@ -305,3 +307,80 @@ Base64 エンコードされた画像データ（純粋な Base64 文字列ま�
   "target": "thumb"
 }
 ```
+
+### 5.10 `analyze_image`（Gemini AI による衣類画像の自動タグ抽出）
+単体登録時のトリミング済み画像（`base64_data` + `mime_type`）または Google Drive `inbox/` 内の画像ファイル（`file_id`）を入力として受け取り、Gemini REST API (`generateContent`) を呼び出して HANGER 標準のカテゴリ・色・季節分類に準拠したメタデータ候補を返します。
+
+- **利用するスクリプトプロパティ**:
+  - `GEMINI_API_KEY`（必須・未設定時は `CONFIG_ERROR`）
+  - `GEMINI_TAG_MODEL`（任意・未設定時は `gemini-2.5-flash` を既定値として使用）
+- **`payload`（パターン A: クライアント側の Base64 画像）**:
+```json
+{
+  "base64_data": "UklGR...",
+  "mime_type": "image/webp"
+}
+```
+- **`payload`（パターン B: Drive 上のファイル ID 指定）**:
+```json
+{
+  "file_id": "1InboxDriveFileIdExample"
+}
+```
+- **`data` レスポンス**:
+  GAS 側の純粋関数で Markdown コードフェンス除去・未知値の正規化・重複排除を行った安全な JSON を返します。
+```json
+{
+  "name": "オックスフォード ボタンダウン白シャツ",
+  "category": "tops",
+  "sub_category": "shirt",
+  "colors": ["white"],
+  "seasons": ["spring", "autumn", "winter"],
+  "material_memo": "コットンブロード・オックスフォード系（推定）",
+  "confidence_note": "ボタンダウン襟と織り目からシャツと判定しました。",
+  "model": "gemini-2.5-flash"
+}
+```
+
+### 5.11 `list_inbox`（Google Drive `inbox/` 内の未処理画像一覧取得）
+スクリプトプロパティ `INBOX_FOLDER_ID` で指定されたフォルダ直下にある画像ファイル（`image/*` かつゴミ箱外）を取得し、最終更新日時（`updated_at`）の新しい順（降順）で返します。
+
+- **`payload`**: `{}`（省略可）
+- **`data` レスポンス**:
+```json
+{
+  "files": [
+    {
+      "file_id": "1InboxDriveFileIdExample",
+      "name": "IMG_4821.JPG",
+      "mime_type": "image/jpeg",
+      "size_bytes": 1843200,
+      "updated_at": "2026-12-05T14:20:00.000Z",
+      "thumb_url": "https://lh3.googleusercontent.com/d/1InboxDriveFileIdExample=w600"
+    }
+  ]
+}
+```
+
+### 5.12 `import_inbox_file`（`inbox/` 画像の本登録フォルダ移動＆サムネイル保存）
+`LockService.getScriptLock()` の排他制御下で実行されます。指定された `file_id` が現在 `INBOX_FOLDER_ID` に存在することを検証したうえで `PHOTO_FOLDER_ID` へ移動し（重複取り込みを防止）、オプションでクライアント生成の WebP サムネイル（`thumb_base64`）が渡された場合は `THUMB_FOLDER_ID` へ保存します。
+
+- **`payload`**:
+```json
+{
+  "file_id": "1InboxDriveFileIdExample",
+  "thumb_base64": "UklGR...",
+  "thumb_mime_type": "image/webp",
+  "thumb_filename": "item_550e8400_thumb.webp"
+}
+```
+（※ `thumb_base64`, `thumb_mime_type`, `thumb_filename` は省略可能。省略時は `thumb_file_id` は空文字 `""` となり、`thumb_url` は移動後の `image_file_id` を参照します）
+- **`data` レスポンス**:
+```json
+{
+  "image_file_id": "1InboxDriveFileIdExample",
+  "thumb_file_id": "1GeneratedThumbFileIdExample",
+  "thumb_url": "https://lh3.googleusercontent.com/d/1GeneratedThumbFileIdExample=w600"
+}
+```
+

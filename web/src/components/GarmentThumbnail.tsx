@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getDriveImageUrl } from '../api/gasClient.ts';
+import { resolveImagePreviewSrc } from '../api/gasClient.ts';
 import {
   getCategoryLabel,
   getColorMeta,
@@ -13,6 +13,7 @@ export interface GarmentThumbnailProps {
   colors: string;
   thumbFileId?: string;
   imageFileId?: string;
+  previewSrc?: string;
   size?: 'card' | 'mini' | 'detail';
 }
 
@@ -141,27 +142,31 @@ export function GarmentThumbnail({
   colors,
   thumbFileId = '',
   imageFileId = '',
+  previewSrc = '',
   size = 'card',
 }: GarmentThumbnailProps) {
-  const effectiveFileId = thumbFileId.trim() || imageFileId.trim();
+  const effectiveSource =
+    previewSrc.trim() || thumbFileId.trim() || imageFileId.trim();
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
     setImgFailed(false);
-  }, [effectiveFileId]);
+  }, [effectiveSource]);
 
   const width = size === 'detail' ? 800 : 600;
-  const driveUrl = effectiveFileId ? getDriveImageUrl(effectiveFileId, width) : '';
+  const resolvedUrl = effectiveSource
+    ? resolveImagePreviewSrc(effectiveSource, width)
+    : '';
 
   const colorTokens = parseCsvTokens(colors);
   const primaryColor = getColorMeta(colorTokens[0] ?? '');
   const categoryLabel = getCategoryLabel(category);
 
-  if (driveUrl && !imgFailed) {
+  if (resolvedUrl && !imgFailed) {
     return (
       <div className={`garment-thumb garment-thumb--${size} has-photo`}>
         <img
-          src={driveUrl}
+          src={resolvedUrl}
           alt={name}
           loading="lazy"
           className="garment-thumb-img"

@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react';
+import { GasClientError } from '../api/gasClient.ts';
 import {
   CATEGORY_OPTIONS,
   COLOR_OPTIONS,
@@ -9,6 +17,7 @@ import {
 } from '../constants/wardrobe.ts';
 import { useElapsedSeconds } from '../hooks/useElapsedSeconds.ts';
 import type {
+  AnalyzeImageData,
   Item,
   ItemStatus,
   Location,
@@ -17,6 +26,17 @@ import type {
 } from '../types/models.ts';
 import { parseCsvTokens } from '../utils/closetFilter.ts';
 import {
+  DEFAULT_CROP_PARAMS,
+  generateDualCompressedImages,
+  readFileAsDataUrl,
+  renderCroppedPreviewDataUrl,
+  runOptionalBackgroundRemoval,
+  stripDataUrlPrefix,
+  type DualCompressedResult,
+  type NormalizedCropParams,
+} from '../utils/imagePipeline.ts';
+import {
+  applyAiSuggestionToDraft,
   buildUpsertItemPayload,
   createItemFormDraft,
   isItemFormDirty,
@@ -26,6 +46,7 @@ import {
 } from '../utils/modalGuard.ts';
 import { getSuggestedBoxNames } from '../utils/storageMap.ts';
 import { GarmentThumbnail } from './GarmentThumbnail.tsx';
+import { PhotoStudioControls } from './PhotoStudioControls.tsx';
 
 export interface ItemFormModalProps {
   mode: 'create' | 'edit';
@@ -36,6 +57,15 @@ export interface ItemFormModalProps {
   allItems: readonly Item[];
   onSave: (payload: UpsertItemPayload) => Promise<void>;
   onArchive?: (itemId: string) => Promise<void>;
+  onUploadDualImages?: (
+    assets: DualCompressedResult
+  ) => Promise<{ imageFileId: string; thumbFileId: string }>;
+  onAnalyzeImage?: (params: {
+    base64Data?: string;
+    mimeType?: string;
+    fileId?: string;
+    filename?: string;
+  }) => Promise<AnalyzeImageData>;
   onClose: () => void;
 }
 
@@ -60,6 +90,8 @@ export function ItemFormModal({
   allItems,
   onSave,
   onArchive,
+  onUploadDualImages,
+  onAnalyzeImage,
   onClose,
 }: ItemFormModalProps) {
   const initialDraft = useMemo(
@@ -71,6 +103,8 @@ export function ItemFormModal({
     [item, defaultStorageType, defaultStorageBox]
   );
 
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+
   const [draft, setDraft] = useState<ItemFormDraft>(initialDraft);
   const [customColorInput, setCustomColorInput] = useState('');
   const [busyKind, setBusyKind] = useState<'idle' | 'saving' | 'archiving'>('idle');
@@ -79,22 +113,75 @@ export function ItemFormModal({
   const [confirmArchiveOpen, setConfirmArchiveOpen] = useState(false);
   const [backdropNotice, setBackdropNotice] = useState(false);
 
-  const isSubmitting = busyKind !== 'idle';
-  const elapsedSeconds = useElapsedSeconds(isSubmitting);
-  const isDirty = useMemo(
-    () => isItemFormDirty(initialDraft, draft),
-    [initialDraft, draft]
+  // Step 2: モーダル内での写真追加・差し替え & オンデマンドAIタグ付け状態
+  const [pendingPhotoUrl, setPendingPhotoUrl] = useState<string>('');
+  const [pendingFilename, setPendingFilename] = useState<string>('');
+  const [cropParams, setCropParams] = useState<NormalizedCropParams>(
+    DEFAULT_CROP_PARAMS
   );
+  const [croppedPreviewUrl, setCroppedPreviewUrl] = useState<string>('');
+  const [bgRemovedPreviewUrl, setBgRemovedPreviewUrl] = useState<string>('');
+  const [isRemovingBg, setIsRemovingBg] = useState<boolean>(false);
+  const [bgNotice, setBgNotice] = useState<{
+    kind: 'info' | 'warn';
+    text: string;
+  } | null>(null);
+
+  const [isAnalyzingPhoto, setIsAnalyzingPhoto] = useState<boolean>(false);
+  const [modalAiResult, setModalAiResult] = useState<AnalyzeImageData | null>(
+    null
+  );
+  const [modalAiError, setModalAiError] = useState<string>('');
+
+  const isSubmitting = busyKind !== 'idle';
+  const isBusyAny = isSubmitting || isRemovingBg || isAnalyzingPhoto;
+  const elapsedSeconds = useElapsedSeconds(isSubmitting);
+  const analyzeElapsedSeconds = useElapsedSeconds(isAnalyzingPhoto);
+
+  const isDirty = useMemo(
+    () =>
+      isItemFormDirty(initialDraft, draft) ||
+      Boolean(pendingPhotoUrl) ||
+      Boolean(modalAiResult),
+    [initialDraft, draft, pendingPhotoUrl, modalAiResult]
+  );
+
+  useEffect(() => {
+    if (!pendingPhotoUrl) {
+      setCroppedPreviewUrl('');
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const rendered = await renderCroppedPreviewDataUrl(
+          pendingPhotoUrl,
+          cropParams,
+          900
+        );
+        if (!cancelled) {
+          setCroppedPreviewUrl(rendered.dataUrl);
+        }
+      } catch {
+        if (!cancelled) {
+          setCroppedPreviewUrl(pendingPhotoUrl);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingPhotoUrl, cropParams]);
 
   const attemptClose = (reason: ModalCloseReason) => {
     const decision = resolveModalCloseAttempt(reason, {
       isDirty,
-      isSubmitting,
+      isSubmitting: isBusyAny,
       disableBackdropClose: true,
     });
 
     if (decision === 'ignore') {
-      if (reason === 'backdrop' && !isSubmitting) {
+      if (reason === 'backdrop' && !isBusyAny) {
         setBackdropNotice(true);
       }
       return;
@@ -114,7 +201,7 @@ export function ItemFormModal({
         e.preventDefault();
         const decision = resolveModalCloseAttempt('escape', {
           isDirty,
-          isSubmitting,
+          isSubmitting: isBusyAny,
           disableBackdropClose: true,
         });
         if (decision === 'confirm_discard') {
@@ -126,7 +213,7 @@ export function ItemFormModal({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isDirty, isSubmitting, onClose]);
+  }, [isDirty, isBusyAny, onClose]);
 
   const activeCategoryOption = useMemo(
     () => CATEGORY_OPTIONS.find((c) => c.value === draft.category) ?? null,
@@ -137,6 +224,124 @@ export function ItemFormModal({
     () => getSuggestedBoxNames(draft.storage_type, locations, allItems),
     [draft.storage_type, locations, allItems]
   );
+
+  const handlePhotoFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setErrorMessage('画像ファイル（image/*）を選択してください。');
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      setPendingPhotoUrl(dataUrl);
+      setPendingFilename(file.name);
+      setCropParams({ ...DEFAULT_CROP_PARAMS });
+      setBgRemovedPreviewUrl('');
+      setBgNotice(null);
+      setModalAiError('');
+      setErrorMessage('');
+      setConfirmDiscardOpen(false);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : '画像の読み込みに失敗しました。'
+      );
+    }
+  };
+
+  const handleCancelPendingPhoto = () => {
+    setPendingPhotoUrl('');
+    setPendingFilename('');
+    setCroppedPreviewUrl('');
+    setBgRemovedPreviewUrl('');
+    setBgNotice(null);
+  };
+
+  const handleRunModalBgRemoval = async () => {
+    const target = croppedPreviewUrl || pendingPhotoUrl;
+    if (!target) return;
+    setIsRemovingBg(true);
+    setBgNotice(null);
+    try {
+      const outcome = await runOptionalBackgroundRemoval(target);
+      if (outcome.ok) {
+        setBgRemovedPreviewUrl(outcome.previewDataUrl);
+        setBgNotice({
+          kind: 'info',
+          text: '背景透過を適用しました。',
+        });
+      } else {
+        setBgRemovedPreviewUrl('');
+        setBgNotice({
+          kind: 'warn',
+          text: outcome.message,
+        });
+      }
+    } finally {
+      setIsRemovingBg(false);
+    }
+  };
+
+  const canAnalyzePhoto =
+    Boolean(onAnalyzeImage) &&
+    (Boolean(pendingPhotoUrl) ||
+      Boolean(item?.image_file_id && !item.image_file_id.startsWith('data:')));
+
+  const handleRunModalAiTagging = async () => {
+    if (!onAnalyzeImage) return;
+    setIsAnalyzingPhoto(true);
+    setModalAiError('');
+    setConfirmDiscardOpen(false);
+
+    try {
+      let suggestion: AnalyzeImageData;
+      if (pendingPhotoUrl) {
+        const activePreview =
+          bgRemovedPreviewUrl || croppedPreviewUrl || pendingPhotoUrl;
+        let base64Data = activePreview;
+        let mimeType = 'image/webp';
+        try {
+          const dual = await generateDualCompressedImages(activePreview, {
+            alreadyCropped: Boolean(bgRemovedPreviewUrl || croppedPreviewUrl),
+            cropParams,
+            filenameStem: pendingFilename || 'modal_analyze',
+          });
+          base64Data = dual.thumb.base64Data;
+          mimeType = dual.thumb.mimeType;
+        } catch {
+          const stripped = stripDataUrlPrefix(activePreview);
+          base64Data = stripped.base64Data || activePreview;
+          mimeType = stripped.mimeType || 'image/png';
+        }
+        suggestion = await onAnalyzeImage({
+          base64Data,
+          mimeType,
+          filename: pendingFilename,
+        });
+      } else if (item?.image_file_id) {
+        suggestion = await onAnalyzeImage({
+          fileId: item.image_file_id,
+          filename: item.name,
+        });
+      } else {
+        return;
+      }
+
+      setModalAiResult(suggestion);
+      setDraft((prev) => applyAiSuggestionToDraft(prev, suggestion));
+    } catch (err) {
+      if (err instanceof GasClientError) {
+        setModalAiError(err.hint ? `${err.message}（${err.hint}）` : err.message);
+      } else {
+        setModalAiError(
+          err instanceof Error ? err.message : 'AI自動タグ付けに失敗しました。'
+        );
+      }
+    } finally {
+      setIsAnalyzingPhoto(false);
+    }
+  };
 
   const toggleColor = (colorValue: string) => {
     setDraft((prev) => {
@@ -192,22 +397,51 @@ export function ItemFormModal({
     setErrorMessage('');
     setConfirmDiscardOpen(false);
 
-    let payload: UpsertItemPayload;
-    try {
-      payload = buildUpsertItemPayload(draft, item);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : '入力内容を確認してください。');
+    if (!draft.name.trim()) {
+      setErrorMessage('アイテム名は必須です。');
       return;
     }
 
     setBusyKind('saving');
     try {
+      let uploadedIds: { imageFileId: string; thumbFileId: string } | null = null;
+      if (pendingPhotoUrl && onUploadDualImages) {
+        const sourceForCompression = bgRemovedPreviewUrl || pendingPhotoUrl;
+        const dual = await generateDualCompressedImages(sourceForCompression, {
+          cropParams,
+          alreadyCropped: Boolean(bgRemovedPreviewUrl),
+          filenameStem: pendingFilename || draft.name,
+        });
+        uploadedIds = await onUploadDualImages(dual);
+      }
+
+      const aiTagsJson = modalAiResult
+        ? JSON.stringify({
+            ...modalAiResult,
+            analyzed_at: new Date().toISOString(),
+          })
+        : undefined;
+
+      const payload = buildUpsertItemPayload(draft, item, {
+        ...(uploadedIds
+          ? {
+              image_file_id: uploadedIds.imageFileId,
+              thumb_file_id: uploadedIds.thumbFileId,
+            }
+          : {}),
+        ...(aiTagsJson ? { ai_tags_json: aiTagsJson } : {}),
+      });
+
       await onSave(payload);
       onClose();
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'アイテムの保存に失敗しました。'
-      );
+      if (err instanceof GasClientError) {
+        setErrorMessage(err.hint ? `${err.message}（${err.hint}）` : err.message);
+      } else {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'アイテムの保存に失敗しました。'
+        );
+      }
       setBusyKind('idle');
     }
   };
@@ -229,6 +463,10 @@ export function ItemFormModal({
 
   const customColors = draft.colors.filter(
     (c) => !COLOR_OPTIONS.some((opt) => opt.value === c.toLowerCase())
+  );
+
+  const hasExistingOrPendingPhoto = Boolean(
+    pendingPhotoUrl || item?.thumb_file_id || item?.image_file_id
   );
 
   return (
@@ -254,7 +492,7 @@ export function ItemFormModal({
             </h2>
             <p className="modal-subtitle">
               {mode === 'create'
-                ? '手持ち服の名前・色・収納場所を登録します（カメラ撮影・画像登録は Step 2 で対応）'
+                ? '手持ち服の写真・名前・色・収納場所を登録します（AI自動タグ付け対応）'
                 : item
                   ? `最終更新: ${formatIsoToLocal(item.updated_at)}`
                   : ''}
@@ -266,7 +504,7 @@ export function ItemFormModal({
             className="icon-close-btn"
             aria-label="モーダルを閉じる"
             onClick={() => attemptClose('close_button')}
-            disabled={isSubmitting}
+            disabled={isBusyAny}
           >
             ✕
           </button>
@@ -323,6 +561,15 @@ export function ItemFormModal({
 
           <div className="item-modal-top-grid">
             <div className="item-modal-preview-col">
+              <input
+                ref={photoInputRef}
+                id="modal-photo-file-input"
+                type="file"
+                accept="image/*"
+                className="sr-only-file-input"
+                onChange={(e) => void handlePhotoFileChange(e)}
+              />
+
               <GarmentThumbnail
                 name={draft.name || '新規アイテム'}
                 category={draft.category}
@@ -330,16 +577,112 @@ export function ItemFormModal({
                 colors={draft.colors.join(',')}
                 thumbFileId={item?.thumb_file_id}
                 imageFileId={item?.image_file_id}
+                previewSrc={
+                  bgRemovedPreviewUrl || croppedPreviewUrl || pendingPhotoUrl
+                }
                 size="detail"
               />
+
+              <div className="modal-photo-action-stack">
+                {onUploadDualImages && (
+                  <button
+                    id="modal-select-photo-btn"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => photoInputRef.current?.click()}
+                    disabled={isBusyAny}
+                  >
+                    {hasExistingOrPendingPhoto ? '写真を変更' : '写真を追加'}
+                  </button>
+                )}
+
+                {pendingPhotoUrl && (
+                  <button
+                    id="modal-cancel-photo-btn"
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={handleCancelPendingPhoto}
+                    disabled={isBusyAny}
+                  >
+                    写真選択を取り消す
+                  </button>
+                )}
+
+                {canAnalyzePhoto && (
+                  <button
+                    id="modal-ai-tag-btn"
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void handleRunModalAiTagging()}
+                    disabled={isBusyAny}
+                  >
+                    {isAnalyzingPhoto ? (
+                      <>
+                        <span className="spinner" aria-hidden="true" />
+                        <span>AI解析中 ({analyzeElapsedSeconds.toFixed(1)}s)</span>
+                      </>
+                    ) : (
+                      <span>AIで自動タグ付け</span>
+                    )}
+                  </button>
+                )}
+              </div>
+
               <p className="preview-caption">
-                {item?.thumb_file_id || item?.image_file_id
-                  ? 'Google Drive サムネイル表示中'
-                  : '画像未設定（カテゴリ・色に応じたシルエット表示 / Step 2 で写真追加対応）'}
+                {pendingPhotoUrl
+                  ? '選択中の新しい写真（保存時に WebP 自動圧縮＆アップロード）'
+                  : item?.thumb_file_id || item?.image_file_id
+                    ? '登録済みサムネイル表示中'
+                    : '画像未設定（カテゴリ・色に応じたシルエット表示）'}
               </p>
             </div>
 
             <div className="item-modal-primary-fields">
+              {pendingPhotoUrl && (
+                <PhotoStudioControls
+                  sourceDataUrl={pendingPhotoUrl}
+                  croppedPreviewUrl={croppedPreviewUrl}
+                  bgRemovedPreviewUrl={bgRemovedPreviewUrl}
+                  cropParams={cropParams}
+                  onChangeCropParams={(next) => {
+                    setCropParams(next);
+                    if (bgRemovedPreviewUrl) {
+                      setBgRemovedPreviewUrl('');
+                    }
+                  }}
+                  onRunBgRemoval={() => void handleRunModalBgRemoval()}
+                  onRevertBgRemoval={() => {
+                    setBgRemovedPreviewUrl('');
+                    setBgNotice({
+                      kind: 'info',
+                      text: 'トリミング済みの元画像に戻しました。',
+                    });
+                  }}
+                  isRemovingBg={isRemovingBg}
+                  bgNotice={bgNotice}
+                  compact={true}
+                  idPrefix="modal-studio"
+                  disabled={isSubmitting}
+                />
+              )}
+
+              {modalAiResult?.confidence_note && (
+                <div className="ai-suggestion-feedback" role="status">
+                  <div className="ai-feedback-top">
+                    <span className="badge badge-ok">AI候補を反映済み</span>
+                    <span className="ai-model-tag">{modalAiResult.model}</span>
+                  </div>
+                  <p className="ai-confidence-note">
+                    {modalAiResult.confidence_note}
+                  </p>
+                </div>
+              )}
+
+              {modalAiError && (
+                <div className="status-banner is-error" role="alert">
+                  <p className="status-message">{modalAiError}</p>
+                </div>
+              )}
               <div className="field-group">
                 <label htmlFor="item-name-input" className="field-label">
                   アイテム名 <span className="required-mark">*</span>
@@ -764,7 +1107,7 @@ export function ItemFormModal({
                 type="button"
                 className="btn btn-ghost-danger"
                 onClick={() => setConfirmArchiveOpen(true)}
-                disabled={isSubmitting}
+                disabled={isBusyAny}
               >
                 手放す（アーカイブ）
               </button>
@@ -776,7 +1119,7 @@ export function ItemFormModal({
               type="button"
               className="btn btn-secondary"
               onClick={() => attemptClose('cancel_button')}
-              disabled={isSubmitting}
+              disabled={isBusyAny}
             >
               キャンセル
             </button>
@@ -785,7 +1128,7 @@ export function ItemFormModal({
               type="submit"
               form="item-edit-form"
               className="btn btn-primary"
-              disabled={isSubmitting}
+              disabled={isBusyAny}
             >
               {busyKind === 'saving' ? (
                 <>

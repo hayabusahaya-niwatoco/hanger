@@ -1,13 +1,15 @@
 /**
- * HANGER - Google Apps Script Web API Backend (Step 0)
+ * HANGER - Google Apps Script Web API Backend (Step 0 - Step 2)
  *
  * `hanger-db` スプレッドシートにコンテナバインドして使用する Web API 実装。
- * シークレット・フォルダIDはすべて PropertiesService.getScriptProperties() から取得し、
- * コード内には一切ハードコードしない。
+ * シークレット・フォルダID・モデル名はすべて PropertiesService.getScriptProperties() から取得し、
+ * コード内には一切ハードコードしない（GEMINI_TAG_MODEL のみ未設定時の既定値を持つ）。
  */
 
-const API_VERSION = '0.1.0';
+const API_VERSION = '0.2.0';
 const LOCK_TIMEOUT_MS = 10000;
+const DEFAULT_GEMINI_TAG_MODEL = 'gemini-2.5-flash';
+const MAX_ANALYZE_IMAGE_BYTES = 18 * 1024 * 1024;
 
 const SCRIPT_PROP_KEYS = {
   API_PASSCODE: 'API_PASSCODE',
@@ -15,6 +17,7 @@ const SCRIPT_PROP_KEYS = {
   THUMB_FOLDER_ID: 'THUMB_FOLDER_ID',
   INBOX_FOLDER_ID: 'INBOX_FOLDER_ID',
   GEMINI_API_KEY: 'GEMINI_API_KEY',
+  GEMINI_TAG_MODEL: 'GEMINI_TAG_MODEL',
 };
 
 const SCHEMAS = {
@@ -60,6 +63,325 @@ const SCHEMAS = {
 const VALID_STORAGE_TYPES = ['hanger', 'case', 'seasonal_box'];
 const VALID_ITEM_STATUSES = ['active', 'archived'];
 const VALID_UPLOAD_TARGETS = ['photo', 'thumb'];
+
+const WARDROBE_CATEGORY_SUBCATEGORIES = {
+  tops: ['shirt', 'tshirt', 'knit', 'cardigan', 'sweat', 'polo'],
+  outerwear: ['coat', 'jacket', 'blouson', 'down'],
+  bottoms: ['slacks', 'denim', 'chino', 'wide_pants', 'shorts', 'skirt'],
+  onepiece: ['onepiece', 'setup', 'allinone'],
+  shoes: ['sneakers', 'leather_shoes', 'boots', 'sandals'],
+  bags: ['tote', 'backpack', 'shoulder', 'handbag'],
+  accessories: ['scarf', 'belt', 'hat', 'eyewear', 'watch'],
+};
+
+const WARDROBE_CATEGORY_LABELS = {
+  tops: 'トップス',
+  outerwear: 'アウター',
+  bottoms: 'ボトムス',
+  onepiece: 'ワンピース・セットアップ',
+  shoes: 'シューズ',
+  bags: 'バッグ',
+  accessories: '小物・アクセサリー',
+};
+
+const WARDROBE_SUBCATEGORY_LABELS = {
+  shirt: 'シャツ・ブラウス',
+  tshirt: 'Tシャツ・カットソー',
+  knit: 'ニット・セーター',
+  cardigan: 'カーディガン',
+  sweat: 'スウェット・パーカー',
+  polo: 'ポロシャツ',
+  coat: 'コート',
+  jacket: 'ジャケット・ブレザー',
+  blouson: 'ブルゾン',
+  down: 'ダウン・中綿',
+  slacks: 'スラックス',
+  denim: 'デニム',
+  chino: 'チノ・カジュアルパンツ',
+  wide_pants: 'ワイドパンツ',
+  shorts: 'ショートパンツ',
+  skirt: 'スカート',
+  onepiece: 'ワンピース',
+  setup: 'セットアップ',
+  allinone: 'オールインワン',
+  sneakers: 'スニーカー',
+  leather_shoes: '革靴・ローファー',
+  boots: 'ブーツ',
+  sandals: 'サンダル',
+  tote: 'トートバッグ',
+  backpack: 'バックパック',
+  shoulder: 'ショルダーバッグ',
+  handbag: 'ハンドバッグ',
+  scarf: 'マフラー・ストール',
+  belt: 'ベルト',
+  hat: '帽子・キャップ',
+  eyewear: 'メガネ・サングラス',
+  watch: '時計・ジュエリー',
+};
+
+const WARDROBE_COLOR_LABELS = {
+  white: 'ホワイト',
+  black: 'ブラック',
+  gray: 'グレー',
+  charcoal: 'チャコール',
+  navy: 'ネイビー',
+  blue: 'ブルー',
+  sax: 'サックス',
+  beige: 'ベージュ',
+  brown: 'ブラウン',
+  olive: 'オリーブ',
+  green: 'グリーン',
+  red: 'レッド',
+  yellow: 'イエロー',
+  pink: 'ピンク',
+};
+
+const VALID_SEASONS_ORDER = ['spring', 'summer', 'autumn', 'winter'];
+
+const CATEGORY_ALIAS_MAP = {
+  tops: 'tops',
+  top: 'tops',
+  'トップス': 'tops',
+  outerwear: 'outerwear',
+  outer: 'outerwear',
+  'アウター': 'outerwear',
+  bottoms: 'bottoms',
+  bottom: 'bottoms',
+  pants: 'bottoms',
+  'ボトムス': 'bottoms',
+  'パンツ': 'bottoms',
+  onepiece: 'onepiece',
+  dress: 'onepiece',
+  'ワンピース': 'onepiece',
+  'ワンピース・セットアップ': 'onepiece',
+  'セットアップ': 'onepiece',
+  shoes: 'shoes',
+  shoe: 'shoes',
+  footwear: 'shoes',
+  'シューズ': 'shoes',
+  '靴': 'shoes',
+  bags: 'bags',
+  bag: 'bags',
+  'バッグ': 'bags',
+  '鞄': 'bags',
+  accessories: 'accessories',
+  accessory: 'accessories',
+  '小物': 'accessories',
+  'アクセサリー': 'accessories',
+  '小物・アクセサリー': 'accessories',
+};
+
+const SUBCATEGORY_ALIAS_MAP = {
+  shirt: 'shirt',
+  blouse: 'shirt',
+  'シャツ': 'shirt',
+  'ブラウス': 'shirt',
+  'シャツ・ブラウス': 'shirt',
+  tshirt: 'tshirt',
+  't-shirt': 'tshirt',
+  tee: 'tshirt',
+  cutsew: 'tshirt',
+  'Tシャツ': 'tshirt',
+  'tシャツ': 'tshirt',
+  'カットソー': 'tshirt',
+  'Tシャツ・カットソー': 'tshirt',
+  knit: 'knit',
+  sweater: 'knit',
+  'ニット': 'knit',
+  'セーター': 'knit',
+  'ニット・セーター': 'knit',
+  cardigan: 'cardigan',
+  'カーディガン': 'cardigan',
+  sweat: 'sweat',
+  sweatshirt: 'sweat',
+  hoodie: 'sweat',
+  parka: 'sweat',
+  'スウェット': 'sweat',
+  'パーカー': 'sweat',
+  'スウェット・パーカー': 'sweat',
+  polo: 'polo',
+  'ポロシャツ': 'polo',
+  coat: 'coat',
+  'コート': 'coat',
+  jacket: 'jacket',
+  blazer: 'jacket',
+  'ジャケット': 'jacket',
+  'ブレザー': 'jacket',
+  'ジャケット・ブレザー': 'jacket',
+  blouson: 'blouson',
+  'ブルゾン': 'blouson',
+  down: 'down',
+  puffer: 'down',
+  'ダウン': 'down',
+  'ダウン・中綿': 'down',
+  slacks: 'slacks',
+  trousers: 'slacks',
+  'スラックス': 'slacks',
+  denim: 'denim',
+  jeans: 'denim',
+  'デニム': 'denim',
+  'ジーンズ': 'denim',
+  chino: 'chino',
+  chinos: 'chino',
+  'チノ': 'chino',
+  'チノパン': 'chino',
+  'チノ・カジュアルパンツ': 'chino',
+  wide_pants: 'wide_pants',
+  'wide-pants': 'wide_pants',
+  widepants: 'wide_pants',
+  'ワイドパンツ': 'wide_pants',
+  shorts: 'shorts',
+  'ショートパンツ': 'shorts',
+  'ハーフパンツ': 'shorts',
+  skirt: 'skirt',
+  'スカート': 'skirt',
+  onepiece: 'onepiece',
+  'ワンピース': 'onepiece',
+  setup: 'setup',
+  'セットアップ': 'setup',
+  allinone: 'allinone',
+  jumpsuit: 'allinone',
+  'オールインワン': 'allinone',
+  sneakers: 'sneakers',
+  sneaker: 'sneakers',
+  'スニーカー': 'sneakers',
+  leather_shoes: 'leather_shoes',
+  loafers: 'leather_shoes',
+  '革靴': 'leather_shoes',
+  'ローファー': 'leather_shoes',
+  '革靴・ローファー': 'leather_shoes',
+  boots: 'boots',
+  boot: 'boots',
+  'ブーツ': 'boots',
+  sandals: 'sandals',
+  sandal: 'sandals',
+  'サンダル': 'sandals',
+  tote: 'tote',
+  'トート': 'tote',
+  'トートバッグ': 'tote',
+  backpack: 'backpack',
+  rucksack: 'backpack',
+  'バックパック': 'backpack',
+  'リュック': 'backpack',
+  shoulder: 'shoulder',
+  'ショルダー': 'shoulder',
+  'ショルダーバッグ': 'shoulder',
+  handbag: 'handbag',
+  'ハンドバッグ': 'handbag',
+  scarf: 'scarf',
+  stole: 'scarf',
+  muffler: 'scarf',
+  'マフラー': 'scarf',
+  'ストール': 'scarf',
+  'マフラー・ストール': 'scarf',
+  belt: 'belt',
+  'ベルト': 'belt',
+  hat: 'hat',
+  cap: 'hat',
+  '帽子': 'hat',
+  'キャップ': 'hat',
+  '帽子・キャップ': 'hat',
+  eyewear: 'eyewear',
+  glasses: 'eyewear',
+  sunglasses: 'eyewear',
+  'メガネ': 'eyewear',
+  'サングラス': 'eyewear',
+  'メガネ・サングラス': 'eyewear',
+  watch: 'watch',
+  jewelry: 'watch',
+  '時計': 'watch',
+  'ジュエリー': 'watch',
+  '時計・ジュエリー': 'watch',
+};
+
+const COLOR_ALIAS_MAP = {
+  white: 'white',
+  offwhite: 'white',
+  'off-white': 'white',
+  ivory: 'white',
+  cream: 'white',
+  'ホワイト': 'white',
+  'オフホワイト': 'white',
+  'アイボリー': 'white',
+  '白': 'white',
+  black: 'black',
+  'ブラック': 'black',
+  '黒': 'black',
+  gray: 'gray',
+  grey: 'gray',
+  light_gray: 'gray',
+  silver: 'gray',
+  'グレー': 'gray',
+  'ライトグレー': 'gray',
+  '灰': 'gray',
+  charcoal: 'charcoal',
+  dark_gray: 'charcoal',
+  'チャコール': 'charcoal',
+  'チャコールグレー': 'charcoal',
+  navy: 'navy',
+  indigo: 'navy',
+  'ネイビー': 'navy',
+  'インディゴ': 'navy',
+  '紺': 'navy',
+  blue: 'blue',
+  'ブルー': 'blue',
+  '青': 'blue',
+  sax: 'sax',
+  light_blue: 'sax',
+  sky_blue: 'sax',
+  skyblue: 'sax',
+  'サックス': 'sax',
+  'ライトブルー': 'sax',
+  '水色': 'sax',
+  beige: 'beige',
+  ecru: 'beige',
+  sand: 'beige',
+  'ベージュ': 'beige',
+  'エクリュ': 'beige',
+  brown: 'brown',
+  camel: 'brown',
+  mocha: 'brown',
+  'ブラウン': 'brown',
+  'キャメル': 'brown',
+  '茶': 'brown',
+  olive: 'olive',
+  khaki: 'olive',
+  'オリーブ': 'olive',
+  'カーキ': 'olive',
+  green: 'green',
+  mint: 'green',
+  'グリーン': 'green',
+  '緑': 'green',
+  red: 'red',
+  burgundy: 'red',
+  wine: 'red',
+  bordeaux: 'red',
+  'レッド': 'red',
+  'ボルドー': 'red',
+  '赤': 'red',
+  yellow: 'yellow',
+  mustard: 'yellow',
+  gold: 'yellow',
+  'イエロー': 'yellow',
+  'マスタード': 'yellow',
+  '黄': 'yellow',
+  pink: 'pink',
+  coral: 'pink',
+  lavender: 'pink',
+  'ピンク': 'pink',
+};
+
+const SEASON_ALIAS_MAP = {
+  spring: 'spring',
+  '春': 'spring',
+  summer: 'summer',
+  '夏': 'summer',
+  autumn: 'autumn',
+  fall: 'autumn',
+  '秋': 'autumn',
+  winter: 'winter',
+  '冬': 'winter',
+};
 
 // ============================================================================
 // Pure Helpers (Node / Vitest からも直接単体テスト可能な純粋関数群)
@@ -696,6 +1018,519 @@ function parseUploadImagePayload(payload) {
   };
 }
 
+/**
+ * GEMINI_TAG_MODEL スクリプトプロパティを解決・検証する（未設定時は gemini-2.5-flash）
+ * @param {unknown} configuredModel
+ * @return {string}
+ */
+function resolveGeminiTagModel(configuredModel) {
+  let raw = configuredModel == null ? '' : String(configuredModel).trim();
+  if (raw.indexOf('models/') === 0) {
+    raw = raw.slice('models/'.length).trim();
+  }
+  const model = raw || DEFAULT_GEMINI_TAG_MODEL;
+  if (!/^[a-zA-Z0-9._-]+$/.test(model)) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ GEMINI_TAG_MODEL の形式が不正です: ' + model
+    );
+  }
+  return model;
+}
+
+/**
+ * analyze_image ペイロードを検証・正規化する（base64_data または file_id）
+ * @param {Object} payload
+ * @return {{ source: 'base64' | 'file_id', mime_type: string, clean_base64: string, file_id: string }}
+ */
+function parseAnalyzeImagePayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw createApiError('BAD_REQUEST', 'analyze_image の payload が不正です。');
+  }
+
+  const rawBase64 = payload.base64_data != null ? String(payload.base64_data).trim() : '';
+  const fileId = payload.file_id != null ? String(payload.file_id).trim() : '';
+
+  if (rawBase64) {
+    let inferredMime = '';
+    let cleanBase64 = rawBase64;
+    const dataUriMatch = rawBase64.match(/^data:([^;]+);base64,([\s\S]+)$/);
+    if (dataUriMatch) {
+      inferredMime = String(dataUriMatch[1] || '').trim().toLowerCase();
+      cleanBase64 = String(dataUriMatch[2] || '').trim();
+    }
+    cleanBase64 = cleanBase64.replace(/\s+/g, '');
+    const explicitMime = payload.mime_type != null
+      ? String(payload.mime_type).trim().toLowerCase()
+      : '';
+    const mimeType = explicitMime || inferredMime;
+
+    if (!mimeType || mimeType.indexOf('image/') !== 0) {
+      throw createApiError(
+        'BAD_REQUEST',
+        'base64_data 解析時は image/* 形式の mime_type を指定してください。'
+      );
+    }
+    if (!cleanBase64) {
+      throw createApiError('BAD_REQUEST', 'base64_data の中身が空です。');
+    }
+    return {
+      source: 'base64',
+      mime_type: mimeType,
+      clean_base64: cleanBase64,
+      file_id: '',
+    };
+  }
+
+  if (fileId) {
+    return {
+      source: 'file_id',
+      mime_type: '',
+      clean_base64: '',
+      file_id: fileId,
+    };
+  }
+
+  throw createApiError(
+    'BAD_REQUEST',
+    'analyze_image には base64_data または file_id のいずれかを指定してください。'
+  );
+}
+
+/**
+ * 衣類画像からの自動タグ抽出用 Gemini プロンプトを構築する
+ * @return {string}
+ */
+function buildGeminiTaggingPrompt() {
+  return [
+    'あなたは個人向けワードローブ管理アプリ「HANGER」の衣類画像アナリストです。',
+    '添付された衣類・ファッションアイテムの画像を観察し、以下の厳密な JSON オブジェクトのみを出力してください（Markdown のコードフェンスや説明文は不要です）。',
+    '',
+    '出力 JSON スキーマ:',
+    '{',
+    '  "name": "日本語の簡潔で自然なアイテム名（例: オックスフォード ボタンダウン白シャツ、ネイビー ウールシングルブレザー）",',
+    '  "category": "tops | outerwear | bottoms | onepiece | shoes | bags | accessories のいずれか1つ",',
+    '  "sub_category": "以下の対応リストから最も近い識別子を1つ（該当なしは空文字）",',
+    '  "colors": ["white", "black", "gray", "charcoal", "navy", "blue", "sax", "beige", "brown", "olive", "green", "red", "yellow", "pink" から主要な色を最大3つ],',
+    '  "seasons": ["spring", "summer", "autumn", "winter" から着用に適した季節を1〜4つ],',
+    '  "material_memo": "見た目から推測される素材感・織り・お手入れの短い日本語メモ（例: コットンブロード系・通年向け）",',
+    '  "confidence_note": "判定根拠や照明による色味誤差などの短い日本語補足（1文）"',
+    '}',
+    '',
+    'sub_category 対応表:',
+    '- tops: shirt, tshirt, knit, cardigan, sweat, polo',
+    '- outerwear: coat, jacket, blouson, down',
+    '- bottoms: slacks, denim, chino, wide_pants, shorts, skirt',
+    '- onepiece: onepiece, setup, allinone',
+    '- shoes: sneakers, leather_shoes, boots, sandals',
+    '- bags: tote, backpack, shoulder, handbag',
+    '- accessories: scarf, belt, hat, eyewear, watch',
+  ].join('\n');
+}
+
+/**
+ * Gemini generateContent レスポンス JSON からテキスト出力を取り出す
+ * @param {Object} apiResponse
+ * @return {string}
+ */
+function extractGeminiResponseText(apiResponse) {
+  if (!apiResponse || typeof apiResponse !== 'object') {
+    throw createApiError('AI_ERROR', 'Gemini API から有効な応答オブジェクトが得られませんでした。');
+  }
+  const candidates = Array.isArray(apiResponse.candidates) ? apiResponse.candidates : [];
+  if (candidates.length === 0) {
+    const blockReason = apiResponse.promptFeedback && apiResponse.promptFeedback.blockReason
+      ? String(apiResponse.promptFeedback.blockReason)
+      : 'NO_CANDIDATES';
+    throw createApiError(
+      'AI_ERROR',
+      'Gemini API から解析結果が返されませんでした (' + blockReason + ')。別の画像でお試しください。'
+    );
+  }
+
+  const first = candidates[0] || {};
+  const parts = first.content && Array.isArray(first.content.parts) ? first.content.parts : [];
+  const texts = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (part && part.thought === true) continue;
+    if (part && typeof part.text === 'string' && part.text.trim()) {
+      texts.push(part.text.trim());
+    }
+  }
+
+  const joined = texts.join('\n').trim();
+  if (!joined) {
+    throw createApiError('AI_ERROR', 'Gemini API の応答テキストが空でした。');
+  }
+  return joined;
+}
+
+/**
+ * 小カテゴリ識別子から親カテゴリ識別子を逆引きする
+ * @param {string} subCategory
+ * @return {string}
+ */
+function findParentCategoryForSub_(subCategory) {
+  if (!subCategory) return '';
+  const cats = Object.keys(WARDROBE_CATEGORY_SUBCATEGORIES);
+  for (let i = 0; i < cats.length; i += 1) {
+    const cat = cats[i];
+    if (WARDROBE_CATEGORY_SUBCATEGORIES[cat].indexOf(subCategory) !== -1) {
+      return cat;
+    }
+  }
+  return '';
+}
+
+/**
+ * トークン配列または区切り文字列を配列へ展開する
+ * @param {unknown} rawVal
+ * @return {Array<string>}
+ */
+function splitRawTagTokens_(rawVal) {
+  if (Array.isArray(rawVal)) {
+    const out = [];
+    for (let i = 0; i < rawVal.length; i += 1) {
+      if (rawVal[i] == null) continue;
+      const parts = String(rawVal[i]).split(/[,、/・\s]+/);
+      for (let j = 0; j < parts.length; j += 1) {
+        const trimmed = parts[j].trim();
+        if (trimmed) out.push(trimmed);
+      }
+    }
+    return out;
+  }
+  if (typeof rawVal === 'string') {
+    return rawVal
+      .split(/[,、/・\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * Gemini の出力テキスト（またはオブジェクト）をサニタイズ・正規化する純粋関数。
+ * Markdown コードフェンス、欠損キー、不正な列挙値、JSON 破損があっても例外を投げずに安全な構造体を返す。
+ * @param {unknown} rawInput
+ * @return {{
+ *   name: string,
+ *   category: string,
+ *   sub_category: string,
+ *   colors: Array<string>,
+ *   seasons: Array<string>,
+ *   material_memo: string,
+ *   confidence_note: string
+ * }}
+ */
+function sanitizeAiClothingAnalysis(rawInput) {
+  let parsed = null;
+  let parseFailed = false;
+
+  if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    parsed = rawInput;
+  } else if (typeof rawInput === 'string') {
+    let text = rawInput.trim();
+    const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenceMatch && fenceMatch[1]) {
+      text = fenceMatch[1].trim();
+    }
+    if (text) {
+      try {
+        const candidate = JSON.parse(text);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsed = candidate;
+        } else {
+          parseFailed = true;
+        }
+      } catch (_firstErr) {
+        const startBrace = text.indexOf('{');
+        const endBrace = text.lastIndexOf('}');
+        if (startBrace !== -1 && endBrace > startBrace) {
+          try {
+            const extracted = JSON.parse(text.slice(startBrace, endBrace + 1));
+            if (extracted && typeof extracted === 'object' && !Array.isArray(extracted)) {
+              parsed = extracted;
+            } else {
+              parseFailed = true;
+            }
+          } catch (_secondErr) {
+            parseFailed = true;
+          }
+        } else {
+          parseFailed = true;
+        }
+      }
+    } else {
+      parseFailed = true;
+    }
+  } else {
+    parseFailed = true;
+  }
+
+  const src = parsed || {};
+
+  // 1. sub_category & category 正規化
+  const rawSubKey = typeof src.sub_category === 'string' ? src.sub_category.trim() : '';
+  const normalizedSubCandidate =
+    SUBCATEGORY_ALIAS_MAP[rawSubKey] ||
+    SUBCATEGORY_ALIAS_MAP[rawSubKey.toLowerCase()] ||
+    '';
+
+  const rawCatKey = typeof src.category === 'string' ? src.category.trim() : '';
+  let category =
+    CATEGORY_ALIAS_MAP[rawCatKey] ||
+    CATEGORY_ALIAS_MAP[rawCatKey.toLowerCase()] ||
+    '';
+
+  const parentOfSub = findParentCategoryForSub_(normalizedSubCandidate);
+  if (!category && parentOfSub) {
+    category = parentOfSub;
+  }
+
+  let subCategory = normalizedSubCandidate;
+  if (subCategory && category) {
+    const allowedSubs = WARDROBE_CATEGORY_SUBCATEGORIES[category] || [];
+    if (allowedSubs.indexOf(subCategory) === -1) {
+      subCategory = '';
+    }
+  }
+
+  // 2. colors 正規化（wardrobe.ts 定義の標準色トークンへマッピング＆重複排除）
+  const rawColorTokens = splitRawTagTokens_(src.colors);
+  const colors = [];
+  const seenColors = {};
+  for (let i = 0; i < rawColorTokens.length; i += 1) {
+    const token = rawColorTokens[i];
+    const mapped =
+      COLOR_ALIAS_MAP[token] ||
+      COLOR_ALIAS_MAP[token.toLowerCase()] ||
+      '';
+    if (mapped && !seenColors[mapped]) {
+      seenColors[mapped] = true;
+      colors.push(mapped);
+      if (colors.length >= 5) break;
+    }
+  }
+
+  // 3. seasons 正規化（春・夏・秋・冬の定義順で整列）
+  const rawSeasonTokens = splitRawTagTokens_(src.seasons);
+  const seasonSet = {};
+  for (let i = 0; i < rawSeasonTokens.length; i += 1) {
+    const token = rawSeasonTokens[i];
+    const lower = token.toLowerCase();
+    if (
+      lower === 'all' ||
+      lower === 'all_season' ||
+      lower === 'allseason' ||
+      token === 'オールシーズン' ||
+      token === '通年'
+    ) {
+      for (let s = 0; s < VALID_SEASONS_ORDER.length; s += 1) {
+        seasonSet[VALID_SEASONS_ORDER[s]] = true;
+      }
+      continue;
+    }
+    const mapped = SEASON_ALIAS_MAP[token] || SEASON_ALIAS_MAP[lower] || '';
+    if (mapped) {
+      seasonSet[mapped] = true;
+    }
+  }
+  const seasons = VALID_SEASONS_ORDER.filter((s) => Boolean(seasonSet[s]));
+
+  // 4. 文字列フィールドのサニタイズ
+  const cleanSingleLine = (val, maxLen) => {
+    if (typeof val !== 'string') return '';
+    return val.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, maxLen);
+  };
+
+  let name = cleanSingleLine(src.name, 80);
+  if (!name) {
+    const primaryColorLabel = colors.length > 0 ? WARDROBE_COLOR_LABELS[colors[0]] || '' : '';
+    const itemTypeLabel =
+      (subCategory && WARDROBE_SUBCATEGORY_LABELS[subCategory]) ||
+      (category && WARDROBE_CATEGORY_LABELS[category]) ||
+      '衣類アイテム';
+    name = primaryColorLabel ? primaryColorLabel + ' ' + itemTypeLabel : itemTypeLabel;
+  }
+
+  const materialMemo = cleanSingleLine(src.material_memo, 200);
+  let confidenceNote = cleanSingleLine(src.confidence_note, 200);
+  if (!confidenceNote && parseFailed) {
+    confidenceNote = 'AI応答のJSON解析が不完全だったため、手動でタグを確認してください。';
+  }
+
+  return {
+    name: name,
+    category: category,
+    sub_category: subCategory,
+    colors: colors,
+    seasons: seasons,
+    material_memo: materialMemo,
+    confidence_note: confidenceNote,
+  };
+}
+
+/**
+ * Drive inbox フォルダ内のファイル一覧をフィルタ・整形・新着順ソートする純粋関数
+ * @param {Array<Object>} rawFiles
+ * @return {Array<{
+ *   file_id: string,
+ *   name: string,
+ *   mime_type: string,
+ *   size_bytes: number,
+ *   updated_at: string,
+ *   thumb_url: string
+ * }>}
+ */
+function formatInboxFiles(rawFiles) {
+  if (!Array.isArray(rawFiles)) {
+    return [];
+  }
+
+  const valid = [];
+  for (let i = 0; i < rawFiles.length; i += 1) {
+    const entry = rawFiles[i];
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.trashed === true) continue;
+
+    const fileId = String(entry.file_id || '').trim();
+    if (!fileId) continue;
+
+    const mimeType = String(entry.mime_type || '').trim().toLowerCase();
+    if (mimeType.indexOf('image/') !== 0) continue;
+
+    const name = String(entry.name || '').trim() || fileId;
+    const rawSize = Number(entry.size_bytes);
+    const sizeBytes = Number.isFinite(rawSize) && rawSize >= 0 ? Math.floor(rawSize) : 0;
+
+    let updatedIso = '';
+    if (entry.updated_at && typeof entry.updated_at.toISOString === 'function') {
+      updatedIso = entry.updated_at.toISOString();
+    } else if (entry.updated_at != null && String(entry.updated_at).trim()) {
+      const parsedMs = Date.parse(String(entry.updated_at).trim());
+      updatedIso = Number.isNaN(parsedMs)
+        ? String(entry.updated_at).trim()
+        : new Date(parsedMs).toISOString();
+    }
+
+    valid.push({
+      file_id: fileId,
+      name: name,
+      mime_type: mimeType,
+      size_bytes: sizeBytes,
+      updated_at: updatedIso,
+      thumb_url: buildDriveImageUrl(fileId, 600),
+    });
+  }
+
+  valid.sort((a, b) => {
+    const msA = Date.parse(a.updated_at || '');
+    const msB = Date.parse(b.updated_at || '');
+    const validA = !Number.isNaN(msA);
+    const validB = !Number.isNaN(msB);
+    if (validA && validB && msA !== msB) {
+      return msB - msA; // newest first
+    }
+    if (validA !== validB) {
+      return validB ? 1 : -1;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  return valid;
+}
+
+/**
+ * import_inbox_file ペイロードの検証・正規化
+ * @param {Object} payload
+ * @return {{
+ *   file_id: string,
+ *   thumb: null | { filename: string, mime_type: string, clean_base64: string }
+ * }}
+ */
+function parseImportInboxPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw createApiError('BAD_REQUEST', 'import_inbox_file の payload が不正です。');
+  }
+
+  const fileId = payload.file_id != null ? String(payload.file_id).trim() : '';
+  if (!fileId) {
+    throw createApiError('BAD_REQUEST', '取り込み対象の file_id は必須です。');
+  }
+
+  const rawThumbBase64 = payload.thumb_base64 != null ? String(payload.thumb_base64).trim() : '';
+  if (!rawThumbBase64) {
+    return {
+      file_id: fileId,
+      thumb: null,
+    };
+  }
+
+  let inferredMime = '';
+  let cleanThumbBase64 = rawThumbBase64;
+  const dataUriMatch = rawThumbBase64.match(/^data:([^;]+);base64,([\s\S]+)$/);
+  if (dataUriMatch) {
+    inferredMime = String(dataUriMatch[1] || '').trim().toLowerCase();
+    cleanThumbBase64 = String(dataUriMatch[2] || '').trim();
+  }
+  cleanThumbBase64 = cleanThumbBase64.replace(/\s+/g, '');
+
+  if (!cleanThumbBase64) {
+    throw createApiError('BAD_REQUEST', 'thumb_base64 の中身が空です。');
+  }
+
+  const explicitMime = payload.thumb_mime_type != null
+    ? String(payload.thumb_mime_type).trim().toLowerCase()
+    : '';
+  const thumbMimeType = explicitMime || inferredMime || 'image/webp';
+  if (thumbMimeType.indexOf('image/') !== 0) {
+    throw createApiError('BAD_REQUEST', 'thumb_mime_type は image/* 形式で指定してください。');
+  }
+
+  const defaultExt = thumbMimeType === 'image/jpeg' ? 'jpg' : 'webp';
+  const thumbFilename =
+    (payload.thumb_filename != null ? String(payload.thumb_filename).trim() : '') ||
+    'item_' + fileId + '_thumb.' + defaultExt;
+
+  return {
+    file_id: fileId,
+    thumb: {
+      filename: thumbFilename,
+      mime_type: thumbMimeType,
+      clean_base64: cleanThumbBase64,
+    },
+  };
+}
+
+/**
+ * 取り込み対象ファイルの親フォルダ構成を検証し、重複取り込みを防止する純粋関数
+ * @param {Array<string>} parentFolderIds
+ * @param {string} inboxFolderId
+ * @param {string} photoFolderId
+ * @return {boolean}
+ */
+function validateInboxFileMembership(parentFolderIds, inboxFolderId, photoFolderId) {
+  const parents = Array.isArray(parentFolderIds) ? parentFolderIds : [];
+  const cleanInboxId = String(inboxFolderId || '').trim();
+  const cleanPhotoId = String(photoFolderId || '').trim();
+
+  if (cleanInboxId && parents.indexOf(cleanInboxId) !== -1) {
+    return true;
+  }
+  if (cleanPhotoId && parents.indexOf(cleanPhotoId) !== -1) {
+    throw createApiError(
+      'BAD_REQUEST',
+      '指定されたファイルは既に photos フォルダへ取り込み済みです。'
+    );
+  }
+  throw createApiError(
+    'NOT_FOUND',
+    '指定されたファイルは inbox フォルダ内に存在しません（移動または削除済みの可能性があります）。'
+  );
+}
+
 // ============================================================================
 // Google Apps Script Runtime Layer (SpreadsheetApp / DriveApp / LockService)
 // ============================================================================
@@ -712,6 +1547,7 @@ function getAppConfig_() {
     thumbFolderId: (props[SCRIPT_PROP_KEYS.THUMB_FOLDER_ID] || '').trim(),
     inboxFolderId: (props[SCRIPT_PROP_KEYS.INBOX_FOLDER_ID] || '').trim(),
     geminiApiKey: (props[SCRIPT_PROP_KEYS.GEMINI_API_KEY] || '').trim(),
+    geminiTagModel: resolveGeminiTagModel(props[SCRIPT_PROP_KEYS.GEMINI_TAG_MODEL]),
   };
 }
 
@@ -937,6 +1773,7 @@ function handlePing_(config, serverTime) {
     sheets: sheetsStatus,
     folders_configured: foldersConfigured,
     gemini_configured: Boolean(config.geminiApiKey),
+    gemini_tag_model: config.geminiTagModel,
     server_time: serverTime,
   };
 }
@@ -1155,6 +1992,293 @@ function handleUploadImage_(config, payload) {
   };
 }
 
+function handleAnalyzeImage_(config, payload) {
+  if (!config.geminiApiKey) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ GEMINI_API_KEY が設定されていません。'
+    );
+  }
+
+  const parsed = parseAnalyzeImagePayload(payload);
+  let mimeType = parsed.mime_type;
+  let cleanBase64 = parsed.clean_base64;
+
+  if (parsed.source === 'file_id') {
+    let file;
+    try {
+      file = DriveApp.getFileById(parsed.file_id);
+    } catch (_err) {
+      throw createApiError(
+        'NOT_FOUND',
+        '指定された Google Drive ファイルが見つかりません: ' + parsed.file_id
+      );
+    }
+    if (typeof file.isTrashed === 'function' && file.isTrashed()) {
+      throw createApiError(
+        'NOT_FOUND',
+        '指定された Google Drive ファイルはゴミ箱内にあります: ' + parsed.file_id
+      );
+    }
+    const sizeBytes = typeof file.getSize === 'function' ? file.getSize() : 0;
+    if (sizeBytes > MAX_ANALYZE_IMAGE_BYTES) {
+      throw createApiError(
+        'BAD_REQUEST',
+        '解析対象の画像ファイルサイズが大きすぎます（上限 18MB）。'
+      );
+    }
+    const blob = file.getBlob();
+    mimeType = String(blob.getContentType() || file.getMimeType() || '')
+      .trim()
+      .toLowerCase();
+    if (!mimeType || mimeType.indexOf('image/') !== 0) {
+      throw createApiError(
+        'BAD_REQUEST',
+        '指定されたファイルは画像形式 (image/*) ではありません: ' + (mimeType || 'unknown')
+      );
+    }
+    cleanBase64 = Utilities.base64Encode(blob.getBytes());
+  }
+
+  const model = config.geminiTagModel || DEFAULT_GEMINI_TAG_MODEL;
+  const endpoint =
+    'https://generativelanguage.googleapis.com/v1beta/models/' +
+    encodeURIComponent(model) +
+    ':generateContent';
+
+  const requestBody = {
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: buildGeminiTaggingPrompt() },
+          {
+            inline_data: {
+              mime_type: mimeType,
+              data: cleanBase64,
+            },
+          },
+        ],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.2,
+      responseMimeType: 'application/json',
+    },
+  };
+
+  let httpResponse;
+  try {
+    httpResponse = UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: {
+        'x-goog-api-key': config.geminiApiKey,
+      },
+      payload: JSON.stringify(requestBody),
+      muteHttpExceptions: true,
+    });
+  } catch (netErr) {
+    throw createApiError(
+      'AI_ERROR',
+      'Gemini API への通信に失敗しました: ' +
+        (netErr && netErr.message ? netErr.message : String(netErr))
+    );
+  }
+
+  const statusCode = httpResponse.getResponseCode();
+  const responseBodyText = httpResponse.getContentText();
+
+  if (statusCode < 200 || statusCode >= 300) {
+    let apiErrDetail = '';
+    try {
+      const errObj = JSON.parse(responseBodyText);
+      if (errObj && errObj.error && errObj.error.message) {
+        apiErrDetail = String(errObj.error.message);
+      }
+    } catch (_ignore) {
+      apiErrDetail = String(responseBodyText || '').slice(0, 180);
+    }
+    throw createApiError(
+      'AI_ERROR',
+      'Gemini API 呼び出しに失敗しました (HTTP ' +
+        statusCode +
+        ', model: ' +
+        model +
+        ')' +
+        (apiErrDetail ? ': ' + apiErrDetail : '')
+    );
+  }
+
+  let parsedApiResponse;
+  try {
+    parsedApiResponse = JSON.parse(responseBodyText);
+  } catch (_err) {
+    throw createApiError('AI_ERROR', 'Gemini API からの応答を JSON として解析できませんでした。');
+  }
+
+  const candidateText = extractGeminiResponseText(parsedApiResponse);
+  const normalized = sanitizeAiClothingAnalysis(candidateText);
+
+  return Object.assign({}, normalized, {
+    model: model,
+  });
+}
+
+function handleListInbox_(config) {
+  if (!config.inboxFolderId) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ INBOX_FOLDER_ID が設定されていません。'
+    );
+  }
+
+  let inboxFolder;
+  try {
+    inboxFolder = DriveApp.getFolderById(config.inboxFolderId);
+  } catch (_err) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      '指定された Google Drive フォルダ (INBOX_FOLDER_ID) にアクセスできません。ID と権限を確認してください。'
+    );
+  }
+
+  const rawFiles = [];
+  const iter = inboxFolder.getFiles();
+  while (iter.hasNext()) {
+    const file = iter.next();
+    rawFiles.push({
+      file_id: file.getId(),
+      name: file.getName(),
+      mime_type: file.getMimeType(),
+      size_bytes: file.getSize(),
+      updated_at: file.getLastUpdated(),
+      trashed: file.isTrashed(),
+    });
+  }
+
+  const files = formatInboxFiles(rawFiles);
+  return {
+    files: files,
+  };
+}
+
+function handleImportInboxFile_(config, payload) {
+  const parsed = parseImportInboxPayload(payload);
+
+  if (!config.inboxFolderId) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ INBOX_FOLDER_ID が設定されていません。'
+    );
+  }
+  if (!config.photoFolderId) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ PHOTO_FOLDER_ID が設定されていません。'
+    );
+  }
+  if (parsed.thumb && !config.thumbFolderId) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ THUMB_FOLDER_ID が設定されていません。'
+    );
+  }
+
+  let inboxFolder;
+  let photoFolder;
+  let thumbFolder = null;
+  try {
+    inboxFolder = DriveApp.getFolderById(config.inboxFolderId);
+  } catch (_err) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      '指定された Google Drive フォルダ (INBOX_FOLDER_ID) にアクセスできません。'
+    );
+  }
+  try {
+    photoFolder = DriveApp.getFolderById(config.photoFolderId);
+  } catch (_err) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      '指定された Google Drive フォルダ (PHOTO_FOLDER_ID) にアクセスできません。'
+    );
+  }
+  if (parsed.thumb) {
+    try {
+      thumbFolder = DriveApp.getFolderById(config.thumbFolderId);
+    } catch (_err) {
+      throw createApiError(
+        'CONFIG_ERROR',
+        '指定された Google Drive フォルダ (THUMB_FOLDER_ID) にアクセスできません。'
+      );
+    }
+  }
+
+  let file;
+  try {
+    file = DriveApp.getFileById(parsed.file_id);
+  } catch (_err) {
+    throw createApiError(
+      'NOT_FOUND',
+      '取り込み対象の Google Drive ファイルが見つかりません: ' + parsed.file_id
+    );
+  }
+  if (typeof file.isTrashed === 'function' && file.isTrashed()) {
+    throw createApiError(
+      'NOT_FOUND',
+      '指定されたファイルはゴミ箱内にあります: ' + parsed.file_id
+    );
+  }
+
+  const parentIds = [];
+  const parentIter = file.getParents();
+  while (parentIter.hasNext()) {
+    parentIds.push(parentIter.next().getId());
+  }
+  validateInboxFileMembership(parentIds, inboxFolder.getId(), photoFolder.getId());
+
+  const fileMime = String(file.getMimeType() || '').trim().toLowerCase();
+  if (!fileMime || fileMime.indexOf('image/') !== 0) {
+    throw createApiError(
+      'BAD_REQUEST',
+      '取り込み対象のファイルが画像形式 (image/*) ではありません: ' + (fileMime || 'unknown')
+    );
+  }
+
+  if (typeof file.moveTo === 'function') {
+    file.moveTo(photoFolder);
+  } else {
+    photoFolder.addFile(file);
+    inboxFolder.removeFile(file);
+  }
+  const imageFileId = file.getId();
+
+  let thumbFileId = '';
+  if (parsed.thumb && thumbFolder) {
+    let thumbBytes;
+    try {
+      thumbBytes = Utilities.base64Decode(parsed.thumb.clean_base64);
+    } catch (_err) {
+      throw createApiError('BAD_REQUEST', 'thumb_base64 のデコードに失敗しました。');
+    }
+    const thumbBlob = Utilities.newBlob(
+      thumbBytes,
+      parsed.thumb.mime_type,
+      parsed.thumb.filename
+    );
+    const thumbFile = thumbFolder.createFile(thumbBlob);
+    thumbFileId = thumbFile.getId();
+  }
+
+  const effectiveThumbId = thumbFileId || imageFileId;
+  return {
+    image_file_id: imageFileId,
+    thumb_file_id: thumbFileId,
+    thumb_url: buildDriveImageUrl(effectiveThumbId, 600),
+  };
+}
+
 // ============================================================================
 // HTTP Entry Points (doGet / doPost)
 // ============================================================================
@@ -1240,6 +2364,18 @@ function doPost(e) {
         data = withScriptLock_(() => handleUploadImage_(config, req.payload));
         break;
 
+      case 'analyze_image':
+        data = handleAnalyzeImage_(config, req.payload);
+        break;
+
+      case 'list_inbox':
+        data = handleListInbox_(config);
+        break;
+
+      case 'import_inbox_file':
+        data = withScriptLock_(() => handleImportInboxFile_(config, req.payload));
+        break;
+
       default:
         throw createApiError('BAD_REQUEST', '未対応の action です: ' + req.action);
     }
@@ -1258,9 +2394,11 @@ function doPost(e) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     API_VERSION,
+    DEFAULT_GEMINI_TAG_MODEL,
     SCHEMAS,
     VALID_STORAGE_TYPES,
     VALID_ITEM_STATUSES,
+    WARDROBE_CATEGORY_SUBCATEGORIES,
     createApiError,
     constantTimeEquals,
     validatePasscode,
@@ -1279,5 +2417,13 @@ if (typeof module !== 'undefined' && module.exports) {
     prepareUpsertLocation,
     prepareUpsertOutfit,
     parseUploadImagePayload,
+    resolveGeminiTagModel,
+    parseAnalyzeImagePayload,
+    buildGeminiTaggingPrompt,
+    extractGeminiResponseText,
+    sanitizeAiClothingAnalysis,
+    formatInboxFiles,
+    parseImportInboxPayload,
+    validateInboxFileMembership,
   };
 }

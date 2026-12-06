@@ -423,9 +423,17 @@ export function SettingsView({
                       >
                         {pingState.response.data.gemini_configured
                           ? '設定済み'
-                          : '未設定 (Step 3〜)'}
+                          : '未設定 (AI自動タグ任意)'}
                       </span>
                     </li>
+                    {pingState.response.data.gemini_tag_model && (
+                      <li className="check-item">
+                        <span className="check-name">GEMINI_TAG_MODEL</span>
+                        <span className="badge badge-neutral">
+                          {pingState.response.data.gemini_tag_model}
+                        </span>
+                      </li>
+                    )}
                   </ul>
                 </div>
               </div>
