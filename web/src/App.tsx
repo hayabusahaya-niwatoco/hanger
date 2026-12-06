@@ -3,6 +3,7 @@ import { createGasClient, GasClientError } from './api/gasClient.ts';
 import { ClosetView } from './components/ClosetView.tsx';
 import { ItemFormModal } from './components/ItemFormModal.tsx';
 import { LocationFormModal } from './components/LocationFormModal.tsx';
+import { RegisterImportView } from './components/RegisterImportView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { StorageMapView } from './components/StorageMapView.tsx';
 import { getStorageTypeLabel } from './constants/wardrobe.ts';
@@ -10,13 +11,18 @@ import {
   DEMO_STORAGE_KEYS,
   generateLocalUuid,
   loadDemoStateFromStorage,
+  loadPendingDemoInboxFiles,
+  markDemoInboxFileImported,
   readInitialDemoMode,
   resetDemoStateInStorage,
+  resolveDemoAiSuggestion,
   saveDemoStateToStorage,
 } from './data/demoData.ts';
 import { useElapsedSeconds } from './hooks/useElapsedSeconds.ts';
 import type {
+  AnalyzeImageData,
   BatchMoveItemsPayload,
+  InboxFile,
   Item,
   Location,
   StorageType,
@@ -25,8 +31,12 @@ import type {
 } from './types/models.ts';
 import { applyLocalBatchMove } from './utils/batchMove.ts';
 import { serializeCsvTokens } from './utils/closetFilter.ts';
+import type {
+  DualCompressedResult,
+  EncodedImageAsset,
+} from './utils/imagePipeline.ts';
 
-export type PrimaryTab = 'closet' | 'storage' | 'settings';
+export type PrimaryTab = 'closet' | 'storage' | 'register' | 'settings';
 
 const STORAGE_KEYS = {
   WEB_APP_URL: 'hanger.gasWebAppUrl',
@@ -546,6 +556,118 @@ export default function App() {
     showToast('info', `収納場所を削除しました（${elapsed}s）`);
   };
 
+  // --- Step 2: Image Upload, Gemini AI Auto-Tagging & Drive Inbox Handlers ---
+
+  const handleAnalyzeImage = async (params: {
+    base64Data?: string;
+    mimeType?: string;
+    fileId?: string;
+    filename?: string;
+  }): Promise<AnalyzeImageData> => {
+    if (demoMode) {
+      await sleep(340);
+      return resolveDemoAiSuggestion({
+        fileId: params.fileId,
+        filename: params.filename,
+      });
+    }
+
+    const client = getActiveClient();
+    if (params.base64Data) {
+      const res = await client.analyzeImage({
+        base64_data: params.base64Data,
+        mime_type: params.mimeType || 'image/webp',
+      });
+      return res.data;
+    }
+
+    if (params.fileId) {
+      const res = await client.analyzeImage({
+        file_id: params.fileId,
+      });
+      return res.data;
+    }
+
+    throw new Error('解析対象の画像が指定されていません。');
+  };
+
+  const handleUploadDualImages = async (
+    assets: DualCompressedResult
+  ): Promise<{ imageFileId: string; thumbFileId: string }> => {
+    if (demoMode) {
+      await sleep(180);
+      return {
+        imageFileId: assets.thumb.dataUrl,
+        thumbFileId: assets.thumb.dataUrl,
+      };
+    }
+
+    const client = getActiveClient();
+    // LockService 競合を避けるため photo -> thumb の順で直列アップロード
+    const photoRes = await client.uploadImage({
+      target: 'photo',
+      filename: assets.photo.filename,
+      mime_type: assets.photo.mimeType,
+      base64_data: assets.photo.base64Data,
+    });
+    const thumbRes = await client.uploadImage({
+      target: 'thumb',
+      filename: assets.thumb.filename,
+      mime_type: assets.thumb.mimeType,
+      base64_data: assets.thumb.base64Data,
+    });
+
+    return {
+      imageFileId: photoRes.data.file_id,
+      thumbFileId: thumbRes.data.file_id,
+    };
+  };
+
+  const handleListInbox = async (): Promise<InboxFile[]> => {
+    if (demoMode) {
+      await sleep(220);
+      return loadPendingDemoInboxFiles();
+    }
+    const res = await getActiveClient().listInbox();
+    return res.data.files;
+  };
+
+  const handleImportInboxAndCreateItem = async (params: {
+    file: InboxFile;
+    thumbAsset?: EncodedImageAsset;
+    itemPayload: Omit<UpsertItemPayload, 'image_file_id' | 'thumb_file_id'>;
+  }): Promise<void> => {
+    if (demoMode) {
+      await sleep(240);
+      markDemoInboxFileImported(params.file.file_id);
+      const previewUrl = params.thumbAsset?.dataUrl || params.file.thumb_url;
+      await handleSaveItem({
+        ...params.itemPayload,
+        image_file_id: previewUrl,
+        thumb_file_id: previewUrl,
+      });
+      return;
+    }
+
+    const client = getActiveClient();
+    const importRes = await client.importInboxFile({
+      file_id: params.file.file_id,
+      ...(params.thumbAsset
+        ? {
+            thumb_base64: params.thumbAsset.base64Data,
+            thumb_mime_type: params.thumbAsset.mimeType,
+            thumb_filename: params.thumbAsset.filename,
+          }
+        : {}),
+    });
+
+    await handleSaveItem({
+      ...params.itemPayload,
+      image_file_id: importRes.data.image_file_id,
+      thumb_file_id: importRes.data.thumb_file_id,
+    });
+  };
+
   const activeItems = demoMode ? demoData.items : liveData.items;
   const activeLocations = demoMode ? demoData.locations : liveData.locations;
   const needsConnectionSetup =
@@ -571,7 +693,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* デスクトップ用ナビゲーションタブ */}
+          {/* デスクトップ用ナビゲーションタブ（4タブ） */}
           <nav className="desktop-nav" aria-label="メインナビゲーション">
             <button
               id="desktop-tab-closet"
@@ -594,6 +716,17 @@ export default function App() {
               aria-current={activeTab === 'storage' ? 'page' : undefined}
             >
               収納マップ
+            </button>
+            <button
+              id="desktop-tab-register"
+              type="button"
+              className={`desktop-nav-tab ${
+                activeTab === 'register' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('register')}
+              aria-current={activeTab === 'register' ? 'page' : undefined}
+            >
+              登録・取込
             </button>
             <button
               id="desktop-tab-settings"
@@ -687,7 +820,7 @@ export default function App() {
           <div className="demo-mode-inline-bar">
             <span>
               <strong>デモデータモード表示中:</strong>{' '}
-              サンプルのワードローブで検索・編集・衣替え移動をお試しいただけます。
+              サンプルのワードローブで検索・写真登録・AIタグ付け・inbox取り込みをお試しいただけます。
             </span>
             <button
               type="button"
@@ -781,6 +914,23 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'register' && (
+          <RegisterImportView
+            items={activeItems}
+            locations={activeLocations}
+            demoMode={demoMode}
+            needsConnectionSetup={needsConnectionSetup}
+            onAnalyzeImage={handleAnalyzeImage}
+            onUploadDualImages={handleUploadDualImages}
+            onSaveItem={handleSaveItem}
+            onListInbox={handleListInbox}
+            onImportInboxAndCreateItem={handleImportInboxAndCreateItem}
+            onEnableDemoMode={() => handleToggleDemoMode(true)}
+            onOpenSettingsTab={() => setActiveTab('settings')}
+            onOpenClosetTab={() => setActiveTab('closet')}
+          />
+        )}
+
         {activeTab === 'settings' && (
           <SettingsView
             webAppUrl={webAppUrl}
@@ -807,7 +957,7 @@ export default function App() {
         )}
       </main>
 
-      {/* モバイル用ボトムナビゲーションバー */}
+      {/* モバイル用ボトムナビゲーションバー（4タブ） */}
       <nav className="mobile-bottom-nav" aria-label="モバイルナビゲーション">
         <button
           id="mobile-tab-closet"
@@ -865,6 +1015,32 @@ export default function App() {
         </button>
 
         <button
+          id="mobile-tab-register"
+          type="button"
+          className={`mobile-nav-item ${
+            activeTab === 'register' ? 'is-active' : ''
+          }`}
+          onClick={() => setActiveTab('register')}
+          aria-current={activeTab === 'register' ? 'page' : undefined}
+        >
+          <svg
+            width="22"
+            height="22"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+            <circle cx="12" cy="13" r="3" />
+          </svg>
+          <span>登録・取込</span>
+        </button>
+
+        <button
           id="mobile-tab-settings"
           type="button"
           className={`mobile-nav-item ${
@@ -914,6 +1090,8 @@ export default function App() {
           allItems={activeItems}
           onSave={handleSaveItem}
           onArchive={itemModal.mode === 'edit' ? handleArchiveItem : undefined}
+          onUploadDualImages={handleUploadDualImages}
+          onAnalyzeImage={handleAnalyzeImage}
           onClose={() => setItemModal({ open: false })}
         />
       )}

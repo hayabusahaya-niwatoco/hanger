@@ -1,4 +1,6 @@
 import type {
+  AnalyzeImageData,
+  AnalyzeImagePayload,
   BatchMoveItemsData,
   BatchMoveItemsPayload,
   DeleteItemData,
@@ -10,8 +12,12 @@ import type {
   GasRequest,
   GasResponse,
   GasSuccessResponse,
+  ImportInboxFileData,
+  ImportInboxFilePayload,
   ListAllData,
   ListAllPayload,
+  ListInboxData,
+  ListInboxPayload,
   PingData,
   UploadImageData,
   UploadImagePayload,
@@ -69,6 +75,23 @@ export function getDriveImageUrl(fileId: string, width = 600): string {
   if (!trimmed) return '';
   const safeWidth = Number.isFinite(width) && width > 0 ? Math.floor(width) : 600;
   return `https://lh3.googleusercontent.com/d/${encodeURIComponent(trimmed)}=w${safeWidth}`;
+}
+
+/**
+ * Drive ファイル ID またはインライン data:/blob:/https: URL を表示用 URL へ解決する
+ */
+export function resolveImagePreviewSrc(fileIdOrUrl: string, width = 600): string {
+  const trimmed = fileIdOrUrl.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://')
+  ) {
+    return trimmed;
+  }
+  return getDriveImageUrl(trimmed, width);
 }
 
 /**
@@ -136,12 +159,35 @@ function looksLikeHtml(body: string, contentType: string | null): boolean {
   return head.startsWith('<!doctype html') || head.startsWith('<html');
 }
 
-function defaultHintForErrorCode(code: GasErrorCode): string | undefined {
+function defaultHintForErrorCode(
+  code: GasErrorCode,
+  action: GasAction,
+  serverMessage: string
+): string | undefined {
   switch (code) {
     case 'UNAUTHORIZED':
       return '入力したパスコードと GAS 側のスクリプトプロパティ API_PASSCODE が一致しているか確認してください。';
-    case 'CONFIG_ERROR':
+    case 'CONFIG_ERROR': {
+      if (serverMessage.includes('GEMINI_API_KEY') || action === 'analyze_image') {
+        return 'GAS のスクリプトプロパティに GEMINI_API_KEY（および任意で GEMINI_TAG_MODEL）を設定し、「デプロイを管理」→「新バージョン」で反映してください。未設定のまま手動でタグ入力・保存することも可能です。';
+      }
+      if (
+        serverMessage.includes('INBOX_FOLDER_ID') ||
+        action === 'list_inbox' ||
+        (action === 'import_inbox_file' && !serverMessage.includes('PHOTO_FOLDER_ID'))
+      ) {
+        return 'GAS のスクリプトプロパティに INBOX_FOLDER_ID（Google Drive の inbox フォルダ ID）を設定し、フォルダへのアクセス権限を確認してください。';
+      }
+      if (
+        serverMessage.includes('PHOTO_FOLDER_ID') ||
+        serverMessage.includes('THUMB_FOLDER_ID')
+      ) {
+        return 'GAS のスクリプトプロパティ PHOTO_FOLDER_ID / THUMB_FOLDER_ID の設定と Drive フォルダ共有権限を確認してください。';
+      }
       return 'GAS 側のスクリプトプロパティ設定および initSheets() の実行が完了しているか確認してください。';
+    }
+    case 'AI_ERROR':
+      return 'Gemini API でエラーが発生しました。API キー・クォータ上限・GEMINI_TAG_MODEL の設定を確認するか、そのままフォームを手動編集して保存してください。';
     case 'LOCK_TIMEOUT':
       return '他の更新処理と競合しました。数秒待ってから再度実行してください。';
     default:
@@ -242,7 +288,7 @@ export async function callGasApi<TData, TPayload = Record<string, unknown>>(
     const message = parsed.error?.message || 'GAS API がエラーを返しました。';
     throw new GasClientError(code, message, {
       httpStatus: response.status,
-      hint: defaultHintForErrorCode(code),
+      hint: defaultHintForErrorCode(code, action, message),
     });
   }
 
@@ -313,5 +359,25 @@ export function createGasClient(config: GasConnectionConfig) {
         payload,
         options
       ),
+
+    analyzeImage: (payload: AnalyzeImagePayload, options?: GasCallOptions) =>
+      callGasApi<AnalyzeImageData, AnalyzeImagePayload>(
+        config,
+        'analyze_image',
+        payload,
+        options
+      ),
+
+    listInbox: (options?: GasCallOptions) =>
+      callGasApi<ListInboxData, ListInboxPayload>(config, 'list_inbox', {}, options),
+
+    importInboxFile: (payload: ImportInboxFilePayload, options?: GasCallOptions) =>
+      callGasApi<ImportInboxFileData, ImportInboxFilePayload>(
+        config,
+        'import_inbox_file',
+        payload,
+        options
+      ),
   };
 }
+

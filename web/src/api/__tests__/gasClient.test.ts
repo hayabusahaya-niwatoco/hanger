@@ -3,6 +3,7 @@ import {
   createGasClient,
   GasClientError,
   getDriveImageUrl,
+  resolveImagePreviewSrc,
   validateGasWebAppUrl,
 } from '../gasClient.ts';
 
@@ -139,5 +140,172 @@ describe('web/src/api/gasClient.ts', () => {
     expect(getDriveImageUrl('abc_123')).toBe(
       'https://lh3.googleusercontent.com/d/abc_123=w600'
     );
+    expect(resolveImagePreviewSrc('data:image/webp;base64,AAAA')).toBe(
+      'data:image/webp;base64,AAAA'
+    );
+    expect(resolveImagePreviewSrc('driveFile777', 800)).toBe(
+      'https://lh3.googleusercontent.com/d/driveFile777=w800'
+    );
+  });
+
+  it('calls analyze_image, list_inbox, and import_inbox_file with typed payloads', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              name: 'オックスフォード白シャツ',
+              category: 'tops',
+              sub_category: 'shirt',
+              colors: ['white'],
+              seasons: ['spring', 'autumn'],
+              material_memo: '綿100%',
+              confidence_note: '襟元から判定',
+              model: 'gemini-2.5-flash',
+            },
+            server_time: '2026-12-05T15:00:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              files: [
+                {
+                  file_id: 'inbox-001',
+                  name: 'IMG_001.jpg',
+                  mime_type: 'image/jpeg',
+                  size_bytes: 512000,
+                  updated_at: '2026-12-05T14:59:00.000Z',
+                  thumb_url: 'https://lh3.googleusercontent.com/d/inbox-001=w600',
+                },
+              ],
+            },
+            server_time: '2026-12-05T15:01:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              image_file_id: 'inbox-001',
+              thumb_file_id: 'thumb-999',
+              thumb_url: 'https://lh3.googleusercontent.com/d/thumb-999=w600',
+            },
+            server_time: '2026-12-05T15:02:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const client = createGasClient({
+      webAppUrl: SAMPLE_EXEC_URL,
+      passcode: 'secret-pass',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const aiRes = await client.analyzeImage({ file_id: 'inbox-001' });
+    expect(aiRes.data.category).toBe('tops');
+    expect(aiRes.data.model).toBe('gemini-2.5-flash');
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      action: 'analyze_image',
+      passcode: 'secret-pass',
+      payload: { file_id: 'inbox-001' },
+    });
+
+    const inboxRes = await client.listInbox();
+    expect(inboxRes.data.files).toHaveLength(1);
+    expect(inboxRes.data.files[0].file_id).toBe('inbox-001');
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+      action: 'list_inbox',
+      passcode: 'secret-pass',
+      payload: {},
+    });
+
+    const importRes = await client.importInboxFile({
+      file_id: 'inbox-001',
+      thumb_base64: 'UklGRh4=',
+      thumb_mime_type: 'image/webp',
+      thumb_filename: 'item_thumb.webp',
+    });
+    expect(importRes.data).toEqual({
+      image_file_id: 'inbox-001',
+      thumb_file_id: 'thumb-999',
+      thumb_url: 'https://lh3.googleusercontent.com/d/thumb-999=w600',
+    });
+  });
+
+  it('provides actionable hints for missing GEMINI_API_KEY, INBOX_FOLDER_ID, and AI_ERROR', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: 'CONFIG_ERROR',
+              message: 'スクリプトプロパティ GEMINI_API_KEY が設定されていません。',
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: 'CONFIG_ERROR',
+              message: 'スクリプトプロパティ INBOX_FOLDER_ID が設定されていません。',
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: 'AI_ERROR',
+              message: 'Gemini API 呼び出しに失敗しました (HTTP 429)',
+            },
+          }),
+          { status: 200 }
+        )
+      );
+
+    const client = createGasClient({
+      webAppUrl: SAMPLE_EXEC_URL,
+      passcode: 'secret-pass',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(
+      client.analyzeImage({ base64_data: 'AAAA', mime_type: 'image/webp' })
+    ).rejects.toMatchObject({
+      code: 'CONFIG_ERROR',
+      hint: expect.stringContaining('GEMINI_API_KEY'),
+    });
+
+    await expect(client.listInbox()).rejects.toMatchObject({
+      code: 'CONFIG_ERROR',
+      hint: expect.stringContaining('INBOX_FOLDER_ID'),
+    });
+
+    await expect(
+      client.analyzeImage({ file_id: 'inbox-001' })
+    ).rejects.toMatchObject({
+      code: 'AI_ERROR',
+      hint: expect.stringContaining('Gemini API'),
+    });
   });
 });

@@ -36,11 +36,12 @@ describe('Step 1 React UI components rendering', () => {
     expect(withPlaceholder).toContain('プレースホルダー画像');
   });
 
-  it('renders App shell in Demo Mode with 3 navigation tabs, sync button, and closet items', () => {
+  it('renders App shell in Demo Mode with 4 navigation tabs (including 登録・取込), sync button, and closet items', () => {
     const html = renderToStaticMarkup(<App />);
     expect(html).toContain('HANGER');
     expect(html).toContain('クローゼット');
     expect(html).toContain('収納マップ');
+    expect(html).toContain('登録・取込');
     expect(html).toContain('設定');
     expect(html).toContain('同期');
     expect(html).toContain('衣替え・一括移動');

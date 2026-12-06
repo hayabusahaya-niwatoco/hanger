@@ -1,4 +1,5 @@
 import type {
+  ClothingAiSuggestion,
   Item,
   ItemStatus,
   Location,
@@ -74,6 +75,26 @@ export function createItemFormDraft(
   };
 }
 
+/**
+ * Gemini AI 自動タグ提案を編集用ドラフトへ反映する純粋関数
+ */
+export function applyAiSuggestionToDraft(
+  draft: ItemFormDraft,
+  suggestion: ClothingAiSuggestion
+): ItemFormDraft {
+  return {
+    ...draft,
+    name: suggestion.name.trim() || draft.name,
+    category: suggestion.category.trim() || draft.category,
+    sub_category: suggestion.sub_category.trim(),
+    colors:
+      suggestion.colors.length > 0 ? [...suggestion.colors] : draft.colors,
+    seasons:
+      suggestion.seasons.length > 0 ? [...suggestion.seasons] : draft.seasons,
+    material_memo: suggestion.material_memo.trim() || draft.material_memo,
+  };
+}
+
 export function isItemFormDirty(
   initial: ItemFormDraft,
   current: ItemFormDraft
@@ -96,7 +117,12 @@ export function isItemFormDirty(
 
 export function buildUpsertItemPayload(
   draft: ItemFormDraft,
-  existingItem?: Item | null
+  existingItem?: Item | null,
+  overrides?: {
+    image_file_id?: string;
+    thumb_file_id?: string;
+    ai_tags_json?: string | Record<string, unknown>;
+  }
 ): UpsertItemPayload {
   const trimmedName = draft.name.trim();
   if (!trimmedName) {
@@ -116,9 +142,9 @@ export function buildUpsertItemPayload(
     size_label: draft.size_label.trim(),
     measurements_memo: draft.measurements_memo.trim(),
     material_memo: draft.material_memo.trim(),
-    image_file_id: existingItem?.image_file_id ?? '',
-    thumb_file_id: existingItem?.thumb_file_id ?? '',
-    ai_tags_json: existingItem?.ai_tags_json || '{}',
+    image_file_id: overrides?.image_file_id ?? existingItem?.image_file_id ?? '',
+    thumb_file_id: overrides?.thumb_file_id ?? existingItem?.thumb_file_id ?? '',
+    ai_tags_json: overrides?.ai_tags_json ?? (existingItem?.ai_tags_json || '{}'),
     status: draft.status,
   };
 }

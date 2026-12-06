@@ -1,9 +1,15 @@
-import type { Item, Location } from '../types/models.ts';
+import type {
+  AnalyzeImageData,
+  InboxFile,
+  Item,
+  Location,
+} from '../types/models.ts';
 
 export const DEMO_STORAGE_KEYS = {
   ENABLED: 'hanger.demoMode',
   ITEMS: 'hanger.demo.items.v1',
   LOCATIONS: 'hanger.demo.locations.v1',
+  IMPORTED_INBOX_IDS: 'hanger.demo.importedInboxIds.v1',
 } as const;
 
 export const INITIAL_DEMO_LOCATIONS: readonly Location[] = [
@@ -490,6 +496,7 @@ export function resetDemoStateInStorage(): {
   try {
     window.localStorage.removeItem(DEMO_STORAGE_KEYS.ITEMS);
     window.localStorage.removeItem(DEMO_STORAGE_KEYS.LOCATIONS);
+    window.localStorage.removeItem(DEMO_STORAGE_KEYS.IMPORTED_INBOX_IDS);
   } catch {
     // ignore
   }
@@ -506,3 +513,385 @@ export function generateLocalUuid(): string {
     return v.toString(16);
   });
 }
+
+// ============================================================================
+// Step 2 Demo Mode: Studio Garment SVG Data URLs, Mock Drive Inbox & AI Tagging
+// ============================================================================
+
+function encodeSvgToDataUrl(svgMarkup: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup.trim())}`;
+}
+
+export function createDemoGarmentPhotoDataUrl(options: {
+  silhouette: 'shirt' | 'coat' | 'pants' | 'shoes' | 'bag' | 'cardigan';
+  fill: string;
+  stroke: string;
+  accent?: string;
+  backdrop?: string;
+}): string {
+  const bg = options.backdrop ?? '#f2f4f7';
+  const accent = options.accent ?? '#ffffff';
+  let bodyPath = '';
+
+  switch (options.silhouette) {
+    case 'coat':
+      bodyPath = `
+        <path d="M180 110 L245 78 L300 165 L355 78 L420 110 L515 205 L460 278 L412 238 L425 690 L175 690 L188 238 L140 278 L85 205 Z" fill="${options.fill}" stroke="${options.stroke}" stroke-width="10" stroke-linejoin="round"/>
+        <line x1="300" y1="165" x2="300" y2="690" stroke="${options.stroke}" stroke-width="8"/>
+        <circle cx="282" cy="280" r="7" fill="${accent}"/>
+        <circle cx="282" cy="370" r="7" fill="${accent}"/>
+        <circle cx="282" cy="460" r="7" fill="${accent}"/>
+      `;
+      break;
+    case 'pants':
+      bodyPath = `
+        <path d="M185 110 H415 L450 690 H332 L300 340 L268 690 H150 Z" fill="${options.fill}" stroke="${options.stroke}" stroke-width="10" stroke-linejoin="round"/>
+        <line x1="185" y1="158" x2="415" y2="158" stroke="${options.stroke}" stroke-width="8"/>
+        <line x1="255" y1="158" x2="245" y2="290" stroke="${options.stroke}" stroke-width="6"/>
+        <line x1="345" y1="158" x2="355" y2="290" stroke="${options.stroke}" stroke-width="6"/>
+      `;
+      break;
+    case 'shoes':
+      bodyPath = `
+        <path d="M110 510 L150 340 L270 352 L390 432 L495 446 Q530 455 530 505 L530 550 H100 L100 515 Z" fill="${options.fill}" stroke="${options.stroke}" stroke-width="10" stroke-linejoin="round"/>
+        <line x1="100" y1="522" x2="530" y2="522" stroke="${accent}" stroke-width="8"/>
+        <path d="M245 388 L335 426" stroke="${accent}" stroke-width="8" stroke-linecap="round"/>
+      `;
+      break;
+    case 'bag':
+      bodyPath = `
+        <path d="M225 250 V175 C225 112 375 112 375 175 V250" fill="none" stroke="${options.stroke}" stroke-width="14" stroke-linecap="round"/>
+        <path d="M145 250 H455 L432 630 H168 Z" fill="${options.fill}" stroke="${options.stroke}" stroke-width="10" stroke-linejoin="round"/>
+        <rect x="245" y="340" width="110" height="95" rx="12" fill="${accent}" opacity="0.28" stroke="${options.stroke}" stroke-width="6"/>
+      `;
+      break;
+    case 'cardigan':
+      bodyPath = `
+        <path d="M185 118 L245 90 L300 235 L355 90 L415 118 L515 210 L458 286 L408 242 V650 H192 V242 L142 286 L85 210 Z" fill="${options.fill}" stroke="${options.stroke}" stroke-width="10" stroke-linejoin="round"/>
+        <line x1="300" y1="235" x2="300" y2="650" stroke="${options.stroke}" stroke-width="8"/>
+        <circle cx="300" cy="310" r="7" fill="${accent}"/>
+        <circle cx="300" cy="395" r="7" fill="${accent}"/>
+        <circle cx="300" cy="480" r="7" fill="${accent}"/>
+      `;
+      break;
+    case 'shirt':
+    default:
+      bodyPath = `
+        <path d="M185 118 L245 86 L300 148 L355 86 L415 118 L515 210 L456 290 L406 245 V655 H194 V245 L144 290 L85 210 Z" fill="${options.fill}" stroke="${options.stroke}" stroke-width="10" stroke-linejoin="round"/>
+        <line x1="300" y1="148" x2="300" y2="655" stroke="${options.stroke}" stroke-width="7"/>
+        <path d="M245 86 L278 158 L300 136 L322 158 L355 86" fill="none" stroke="${options.stroke}" stroke-width="8" stroke-linejoin="round"/>
+        <circle cx="300" cy="240" r="6" fill="${accent}"/>
+        <circle cx="300" cy="330" r="6" fill="${accent}"/>
+        <circle cx="300" cy="420" r="6" fill="${accent}"/>
+        <circle cx="300" cy="510" r="6" fill="${accent}"/>
+      `;
+      break;
+  }
+
+  const svg = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="600" height="800" viewBox="0 0 600 800">
+      <rect width="600" height="800" fill="${bg}"/>
+      <ellipse cx="300" cy="726" rx="148" ry="18" fill="#0f172a" opacity="0.07"/>
+      ${bodyPath}
+    </svg>
+  `;
+  return encodeSvgToDataUrl(svg);
+}
+
+export interface DemoInboxSampleSpec {
+  file: InboxFile;
+  suggestion: AnalyzeImageData;
+}
+
+export const INITIAL_DEMO_INBOX_SPECS: readonly DemoInboxSampleSpec[] = [
+  {
+    file: {
+      file_id: 'demo-inbox-01',
+      name: 'IMG_5105_chambray_work_shirt.jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 1842600,
+      updated_at: '2026-12-05T15:20:00.000Z',
+      thumb_url: createDemoGarmentPhotoDataUrl({
+        silhouette: 'shirt',
+        fill: '#5b8fd9',
+        stroke: '#1e3a8a',
+        accent: '#f8fafc',
+      }),
+    },
+    suggestion: {
+      name: 'インディゴ シャンブレーワークシャツ',
+      category: 'tops',
+      sub_category: 'shirt',
+      colors: ['blue', 'sax'],
+      seasons: ['spring', 'autumn'],
+      material_memo: 'コットン100% シャンブレー織り（洗濯機洗い可・推定）',
+      confidence_note: '襟形状と霜降り感のある青系織り地からシャンブレーシャツと判定しました（デモAI解析）',
+      model: 'gemini-2.5-flash (demo)',
+    },
+  },
+  {
+    file: {
+      file_id: 'demo-inbox-02',
+      name: 'IMG_5104_balmacaan_coat.jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 2415000,
+      updated_at: '2026-12-05T14:55:00.000Z',
+      thumb_url: createDemoGarmentPhotoDataUrl({
+        silhouette: 'coat',
+        fill: '#29466e',
+        stroke: '#13233b',
+        accent: '#cbd5e1',
+      }),
+    },
+    suggestion: {
+      name: 'ウールギャバジン バルマカーンコート',
+      category: 'outerwear',
+      sub_category: 'coat',
+      colors: ['navy'],
+      seasons: ['spring', 'autumn', 'winter'],
+      material_memo: 'ウール・コットン混紡ギャバジン（ドライ推奨・推定）',
+      confidence_note: '膝丈シルエットと比翼仕立てのフロントからステンカラー／バルマカーンコートと判定しました（デモAI解析）',
+      model: 'gemini-2.5-flash (demo)',
+    },
+  },
+  {
+    file: {
+      file_id: 'demo-inbox-03',
+      name: 'IMG_5103_two_tuck_wide_chinos.jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 1620400,
+      updated_at: '2026-12-05T14:10:00.000Z',
+      thumb_url: createDemoGarmentPhotoDataUrl({
+        silhouette: 'pants',
+        fill: '#dfd0b8',
+        stroke: '#786246',
+        accent: '#fef3c7',
+      }),
+    },
+    suggestion: {
+      name: '2タック ワイドテーパードチノパンツ',
+      category: 'bottoms',
+      sub_category: 'wide_pants',
+      colors: ['beige'],
+      seasons: ['spring', 'summer', 'autumn', 'winter'],
+      material_memo: 'コットンツイル 100%（通年着用可・推定）',
+      confidence_note: '腰回りのタック構造とゆとりのあるワタリ幅からワイドチノと判定しました（デモAI解析）',
+      model: 'gemini-2.5-flash (demo)',
+    },
+  },
+  {
+    file: {
+      file_id: 'demo-inbox-04',
+      name: 'IMG_5102_calf_penny_loafers.jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 1490800,
+      updated_at: '2026-12-05T13:40:00.000Z',
+      thumb_url: createDemoGarmentPhotoDataUrl({
+        silhouette: 'shoes',
+        fill: '#2c3036',
+        stroke: '#111418',
+        accent: '#94a3b8',
+      }),
+    },
+    suggestion: {
+      name: 'ボックスカーフ コインローファー',
+      category: 'shoes',
+      sub_category: 'leather_shoes',
+      colors: ['black'],
+      seasons: ['spring', 'summer', 'autumn', 'winter'],
+      material_memo: 'スムースカウレザー（定期クリーム保湿推奨・推定）',
+      confidence_note: 'サドルストラップ付きのスリッポン形状からコインローファーと判定しました（デモAI解析）',
+      model: 'gemini-2.5-flash (demo)',
+    },
+  },
+  {
+    file: {
+      file_id: 'demo-inbox-05',
+      name: 'IMG_5101_canvas_tool_tote.jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 1384000,
+      updated_at: '2026-12-05T12:30:00.000Z',
+      thumb_url: createDemoGarmentPhotoDataUrl({
+        silhouette: 'bag',
+        fill: '#758564',
+        stroke: '#3d4731',
+        accent: '#e7d8c1',
+      }),
+    },
+    suggestion: {
+      name: 'ヘビーオンス キャンバスツールトート',
+      category: 'bags',
+      sub_category: 'tote',
+      colors: ['olive', 'beige'],
+      seasons: ['spring', 'summer', 'autumn', 'winter'],
+      material_memo: 'コットン帆布（撥水スプレー推奨・推定）',
+      confidence_note: '自立する台形フォルムとフロントポケットからキャンバストートと判定しました（デモAI解析）',
+      model: 'gemini-2.5-flash (demo)',
+    },
+  },
+];
+
+export interface DemoSinglePhotoPreset {
+  id: string;
+  label: string;
+  filename: string;
+  dataUrl: string;
+  suggestion: AnalyzeImageData;
+}
+
+export const DEMO_SINGLE_PHOTO_PRESETS: readonly DemoSinglePhotoPreset[] = [
+  {
+    id: 'preset-sax-shirt',
+    label: 'サックスBDシャツ',
+    filename: 'sample_sax_oxford_shirt.svg',
+    dataUrl: createDemoGarmentPhotoDataUrl({
+      silhouette: 'shirt',
+      fill: '#bae6fd',
+      stroke: '#0369a1',
+      accent: '#ffffff',
+    }),
+    suggestion: {
+      name: 'スーピマコットン サックスボタンダウンシャツ',
+      category: 'tops',
+      sub_category: 'shirt',
+      colors: ['sax', 'white'],
+      seasons: ['spring', 'summer', 'autumn'],
+      material_memo: 'コットン100% オックスフォード（形態安定・推定）',
+      confidence_note: '明るいサックスブルーの色調と襟ボタンからBDシャツと判定しました（デモAI解析）',
+      model: 'gemini-2.5-flash (demo)',
+    },
+  },
+  {
+    id: 'preset-charcoal-cardigan',
+    label: 'チャコールカーディガン',
+    filename: 'sample_charcoal_cardigan.svg',
+    dataUrl: createDemoGarmentPhotoDataUrl({
+      silhouette: 'cardigan',
+      fill: '#64748b',
+      stroke: '#1e293b',
+      accent: '#e2e8f0',
+    }),
+    suggestion: {
+      name: 'ハイゲージメリノ Vネックカーディガン',
+      category: 'tops',
+      sub_category: 'cardigan',
+      colors: ['charcoal'],
+      seasons: ['spring', 'autumn', 'winter'],
+      material_memo: 'エクストラファインメリノウール100%（手洗い可・推定）',
+      confidence_note: 'Vネック前開き構造と細番手ニットの質感からカーディガンと判定しました（デモAI解析）',
+      model: 'gemini-2.5-flash (demo)',
+    },
+  },
+];
+
+export function readImportedDemoInboxIds(): Set<string> {
+  try {
+    if (typeof window === 'undefined') return new Set();
+    const raw = window.localStorage.getItem(DEMO_STORAGE_KEYS.IMPORTED_INBOX_IDS);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((id): id is string => typeof id === 'string'));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return new Set();
+}
+
+export function markDemoInboxFileImported(fileId: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const current = readImportedDemoInboxIds();
+    current.add(fileId);
+    window.localStorage.setItem(
+      DEMO_STORAGE_KEYS.IMPORTED_INBOX_IDS,
+      JSON.stringify([...current])
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadPendingDemoInboxFiles(): InboxFile[] {
+  const imported = readImportedDemoInboxIds();
+  return INITIAL_DEMO_INBOX_SPECS.filter((s) => !imported.has(s.file.file_id)).map(
+    (s) => ({ ...s.file })
+  );
+}
+
+/**
+ * デモモード時のオンデマンド AI タグ抽出シミュレーション
+ */
+export function resolveDemoAiSuggestion(params: {
+  fileId?: string;
+  filename?: string;
+}): AnalyzeImageData {
+  if (params.fileId) {
+    const inboxHit = INITIAL_DEMO_INBOX_SPECS.find(
+      (s) => s.file.file_id === params.fileId
+    );
+    if (inboxHit) {
+      return {
+        ...inboxHit.suggestion,
+        colors: [...inboxHit.suggestion.colors],
+        seasons: [...inboxHit.suggestion.seasons],
+      };
+    }
+  }
+
+  const lowerName = (params.filename ?? '').toLowerCase();
+  const presetHit = DEMO_SINGLE_PHOTO_PRESETS.find(
+    (p) => p.filename.toLowerCase() === lowerName
+  );
+  if (presetHit) {
+    return {
+      ...presetHit.suggestion,
+      colors: [...presetHit.suggestion.colors],
+      seasons: [...presetHit.suggestion.seasons],
+    };
+  }
+
+  if (lowerName.includes('coat') || lowerName.includes('jacket') || lowerName.includes('コート')) {
+    return {
+      name: '撥水ツイル ステンカラーコート',
+      category: 'outerwear',
+      sub_category: 'coat',
+      colors: ['beige'],
+      seasons: ['spring', 'autumn'],
+      material_memo: 'コットンポリエステル混紡（撥水加工・推定）',
+      confidence_note: 'アップロード画像のシルエットからアウター（コート）として自動提案しました（デモモード）',
+      model: 'gemini-2.5-flash (demo)',
+    };
+  }
+
+  if (
+    lowerName.includes('denim') ||
+    lowerName.includes('pants') ||
+    lowerName.includes('slacks') ||
+    lowerName.includes('chino')
+  ) {
+    return {
+      name: 'センタープレス テーパードスラックス',
+      category: 'bottoms',
+      sub_category: 'slacks',
+      colors: ['navy'],
+      seasons: ['spring', 'autumn', 'winter'],
+      material_memo: 'ウォッシャブルウール混（自宅洗濯可・推定）',
+      confidence_note: 'ボトムス画像として自動タグ候補を生成しました（デモモード）',
+      model: 'gemini-2.5-flash (demo)',
+    };
+  }
+
+  return {
+    name: 'オックスフォード レギュラーカラーシャツ',
+    category: 'tops',
+    sub_category: 'shirt',
+    colors: ['white'],
+    seasons: ['spring', 'autumn', 'winter'],
+    material_memo: 'コットン100%（洗濯機洗い可・推定）',
+    confidence_note: 'デモモードのサンプルAI解析結果です。各チップを1タップして自由に修正できます。',
+    model: 'gemini-2.5-flash (demo)',
+  };
+}
+
