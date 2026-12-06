@@ -39,6 +39,13 @@ export interface ClosetViewProps {
   items: readonly Item[];
   locations: readonly Location[];
   needsConnectionSetup: boolean;
+  filter?: ClosetFilterState;
+  onChangeFilter?: (
+    updater:
+      | ClosetFilterState
+      | ((prev: ClosetFilterState) => ClosetFilterState)
+  ) => void;
+  isOfflineReadOnly?: boolean;
   onOpenCreateItem: () => void;
   onOpenEditItem: (item: Item) => void;
   onBatchMove: (payload: BatchMoveItemsPayload) => Promise<void>;
@@ -50,13 +57,21 @@ export function ClosetView({
   items,
   locations,
   needsConnectionSetup,
+  filter: controlledFilter,
+  onChangeFilter,
+  isOfflineReadOnly = false,
   onOpenCreateItem,
   onOpenEditItem,
   onBatchMove,
   onEnableDemoMode,
   onOpenSettingsTab,
 }: ClosetViewProps) {
-  const [filter, setFilter] = useState<ClosetFilterState>(DEFAULT_CLOSET_FILTER);
+  const [internalFilter, setInternalFilter] = useState<ClosetFilterState>(
+    DEFAULT_CLOSET_FILTER
+  );
+  const filter = controlledFilter ?? internalFilter;
+  const setFilter = onChangeFilter ?? setInternalFilter;
+
   const [batchMode, setBatchMode] = useState<boolean>(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [destStorageType, setDestStorageType] = useState<StorageType>('seasonal_box');
@@ -65,6 +80,14 @@ export function ClosetView({
   const [batchError, setBatchError] = useState<string>('');
 
   const batchElapsedSeconds = useElapsedSeconds(isBatchMoving);
+
+  useEffect(() => {
+    if (isOfflineReadOnly && batchMode) {
+      setBatchMode(false);
+      setSelectedIds(new Set());
+      setBatchError('');
+    }
+  }, [isOfflineReadOnly, batchMode]);
 
   const sortedItems = useMemo(() => sortItemsByUpdatedDesc(items), [items]);
   const visibleItems = useMemo(
@@ -239,6 +262,12 @@ export function ClosetView({
               className={`btn ${batchMode ? 'btn-accent-active' : 'btn-secondary'}`}
               onClick={handleToggleBatchMode}
               aria-pressed={batchMode}
+              disabled={isOfflineReadOnly}
+              title={
+                isOfflineReadOnly
+                  ? 'オフライン中は閲覧専用のため一括移動できません'
+                  : undefined
+              }
             >
               <span>{batchMode ? '衣替え選択を終了' : '衣替え・一括移動'}</span>
             </button>
@@ -247,6 +276,12 @@ export function ClosetView({
               type="button"
               className="btn btn-primary hide-on-mobile"
               onClick={onOpenCreateItem}
+              disabled={isOfflineReadOnly}
+              title={
+                isOfflineReadOnly
+                  ? 'オフライン中は新規追加できません'
+                  : undefined
+              }
             >
               <span>＋ アイテム追加</span>
             </button>
@@ -481,6 +516,7 @@ export function ClosetView({
                 type="button"
                 className="btn btn-primary"
                 onClick={onOpenCreateItem}
+                disabled={isOfflineReadOnly}
               >
                 ＋ 新しいアイテムを追加
               </button>
@@ -615,6 +651,7 @@ export function ClosetView({
           type="button"
           className="fab-add-btn"
           onClick={onOpenCreateItem}
+          disabled={isOfflineReadOnly}
           aria-label="新しいアイテムを追加"
         >
           <span className="fab-plus" aria-hidden="true">

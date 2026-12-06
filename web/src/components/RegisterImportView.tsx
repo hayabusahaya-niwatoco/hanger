@@ -52,6 +52,7 @@ export interface RegisterImportViewProps {
   locations: readonly Location[];
   demoMode: boolean;
   needsConnectionSetup: boolean;
+  isOfflineReadOnly?: boolean;
   initialSubMode?: RegisterSubMode;
   initialInboxFiles?: readonly InboxFile[];
   onAnalyzeImage: (params: {
@@ -111,6 +112,7 @@ export function RegisterImportView({
   locations,
   demoMode,
   needsConnectionSetup,
+  isOfflineReadOnly = false,
   initialSubMode = 'single',
   initialInboxFiles,
   onAnalyzeImage,
@@ -942,7 +944,7 @@ export function RegisterImportView({
                 id="single-register-submit-btn"
                 type="submit"
                 className="btn btn-primary"
-                disabled={isSavingSingle || isRemovingBg}
+                disabled={isSavingSingle || isRemovingBg || isOfflineReadOnly}
               >
                 {isSavingSingle ? (
                   <>
@@ -980,7 +982,7 @@ export function RegisterImportView({
                 type="button"
                 className="btn btn-primary"
                 onClick={() => void handleFetchInbox()}
-                disabled={isFetchingInbox || isImportingInbox}
+                disabled={isFetchingInbox || isImportingInbox || isOfflineReadOnly}
               >
                 {isFetchingInbox ? (
                   <>
@@ -1241,7 +1243,7 @@ export function RegisterImportView({
                     id="inbox-import-next-btn"
                     type="submit"
                     className="btn btn-primary"
-                    disabled={isImportingInbox || isAnalyzingInbox}
+                    disabled={isImportingInbox || isAnalyzingInbox || isOfflineReadOnly}
                   >
                     {isImportingInbox ? (
                       <>
