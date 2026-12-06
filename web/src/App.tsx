@@ -1,99 +1,172 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createGasClient, GasClientError } from './api/gasClient.ts';
-import type { GasSuccessResponse, PingData } from './types/models.ts';
+import { ClosetView } from './components/ClosetView.tsx';
+import { ItemFormModal } from './components/ItemFormModal.tsx';
+import { LocationFormModal } from './components/LocationFormModal.tsx';
+import { SettingsView } from './components/SettingsView.tsx';
+import { StorageMapView } from './components/StorageMapView.tsx';
+import { getStorageTypeLabel } from './constants/wardrobe.ts';
+import {
+  DEMO_STORAGE_KEYS,
+  generateLocalUuid,
+  loadDemoStateFromStorage,
+  readInitialDemoMode,
+  resetDemoStateInStorage,
+  saveDemoStateToStorage,
+} from './data/demoData.ts';
+import { useElapsedSeconds } from './hooks/useElapsedSeconds.ts';
+import type {
+  BatchMoveItemsPayload,
+  Item,
+  Location,
+  StorageType,
+  UpsertItemPayload,
+  UpsertLocationPayload,
+} from './types/models.ts';
+import { applyLocalBatchMove } from './utils/batchMove.ts';
+import { serializeCsvTokens } from './utils/closetFilter.ts';
+
+export type PrimaryTab = 'closet' | 'storage' | 'settings';
 
 const STORAGE_KEYS = {
   WEB_APP_URL: 'hanger.gasWebAppUrl',
   PASSCODE: 'hanger.gasPasscode',
 } as const;
 
-type PingViewState =
-  | { kind: 'idle' }
-  | { kind: 'loading' }
-  | {
-      kind: 'success';
-      response: GasSuccessResponse<PingData>;
-      elapsedSeconds: number;
-    }
-  | {
-      kind: 'error';
-      code: string;
-      message: string;
-      hint?: string;
-      elapsedSeconds: number;
-    };
-
 function readInitialStorage(key: string): string {
   try {
+    if (typeof window === 'undefined') return '';
     return window.localStorage.getItem(key) ?? '';
   } catch {
     return '';
   }
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    globalThis.setTimeout(resolve, ms);
+  });
+}
+
+type ItemModalState =
+  | { open: false }
+  | {
+      open: true;
+      mode: 'create';
+      defaultStorageType?: StorageType;
+      defaultStorageBox?: string;
+    }
+  | {
+      open: true;
+      mode: 'edit';
+      item: Item;
+    };
+
+type LocationModalState =
+  | { open: false }
+  | {
+      open: true;
+      mode: 'create';
+      defaultStorageType?: StorageType;
+      defaultBoxName?: string;
+    }
+  | {
+      open: true;
+      mode: 'edit';
+      location: Location;
+    };
+
+interface ToastState {
+  id: number;
+  kind: 'success' | 'info' | 'error';
+  message: string;
+}
+
 export default function App() {
+  const [activeTab, setActiveTab] = useState<PrimaryTab>('closet');
+
   const [webAppUrl, setWebAppUrl] = useState<string>(() =>
     readInitialStorage(STORAGE_KEYS.WEB_APP_URL)
   );
   const [passcode, setPasscode] = useState<string>(() =>
     readInitialStorage(STORAGE_KEYS.PASSCODE)
   );
-  const [savedSnapshot, setSavedSnapshot] = useState<{ url: string; passcode: string }>(
-    () => ({
-      url: readInitialStorage(STORAGE_KEYS.WEB_APP_URL),
-      passcode: readInitialStorage(STORAGE_KEYS.PASSCODE),
-    })
+  const [savedSnapshot, setSavedSnapshot] = useState<{
+    url: string;
+    passcode: string;
+  }>(() => ({
+    url: readInitialStorage(STORAGE_KEYS.WEB_APP_URL),
+    passcode: readInitialStorage(STORAGE_KEYS.PASSCODE),
+  }));
+
+  const [demoMode, setDemoMode] = useState<boolean>(() =>
+    readInitialDemoMode(Boolean(readInitialStorage(STORAGE_KEYS.WEB_APP_URL).trim()))
   );
-  const [showPasscode, setShowPasscode] = useState<boolean>(false);
-  const [saveNotice, setSaveNotice] = useState<string>('');
-  const [pingState, setPingState] = useState<PingViewState>({ kind: 'idle' });
-  const [liveElapsedSeconds, setLiveElapsedSeconds] = useState<number>(0);
 
-  const abortRef = useRef<AbortController | null>(null);
+  const [demoData, setDemoData] = useState<{
+    items: Item[];
+    locations: Location[];
+  }>(() => loadDemoStateFromStorage());
+
+  const [liveData, setLiveData] = useState<{
+    items: Item[];
+    locations: Location[];
+    loadedOnce: boolean;
+    lastServerTime?: string;
+  }>({
+    items: [],
+    locations: [],
+    loadedOnce: false,
+  });
+
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<{
+    code: string;
+    message: string;
+    hint?: string;
+  } | null>(null);
+
+  const [itemModal, setItemModal] = useState<ItemModalState>({ open: false });
+  const [locationModal, setLocationModal] = useState<LocationModalState>({
+    open: false,
+  });
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const syncAbortRef = useRef<AbortController | null>(null);
+  const syncElapsedSeconds = useElapsedSeconds(isSyncing);
+
+  const showToast = useCallback(
+    (kind: ToastState['kind'], message: string) => {
+      const id = Date.now();
+      setToast({ id, kind, message });
+    },
+    []
+  );
 
   useEffect(() => {
-    if (pingState.kind !== 'loading') {
-      return undefined;
-    }
-    const startedAt = performance.now();
-    setLiveElapsedSeconds(0);
+    if (!toast) return undefined;
+    const timer = window.setTimeout(() => {
+      setToast((prev) => (prev?.id === toast.id ? null : prev));
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
-    const timerId = window.setInterval(() => {
-      const sec = (performance.now() - startedAt) / 1000;
-      setLiveElapsedSeconds(sec);
-    }, 100);
+  const persistConnectionSettings = useCallback(
+    (nextUrl: string, nextPasscode: string): boolean => {
+      try {
+        window.localStorage.setItem(STORAGE_KEYS.WEB_APP_URL, nextUrl);
+        window.localStorage.setItem(STORAGE_KEYS.PASSCODE, nextPasscode);
+        setSavedSnapshot({ url: nextUrl, passcode: nextPasscode });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    []
+  );
 
-    return () => {
-      window.clearInterval(timerId);
-    };
-  }, [pingState.kind]);
-
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  const isDirty =
-    webAppUrl !== savedSnapshot.url || passcode !== savedSnapshot.passcode;
-
-  const persistToLocalStorage = (nextUrl: string, nextPasscode: string) => {
-    try {
-      window.localStorage.setItem(STORAGE_KEYS.WEB_APP_URL, nextUrl);
-      window.localStorage.setItem(STORAGE_KEYS.PASSCODE, nextPasscode);
-      setSavedSnapshot({ url: nextUrl, passcode: nextPasscode });
-      setSaveNotice('ブラウザの localStorage に保存しました');
-    } catch {
-      setSaveNotice('localStorage への保存に失敗しました');
-    }
-  };
-
-  const handleSaveSettings = () => {
-    persistToLocalStorage(webAppUrl.trim(), passcode);
-  };
-
-  const handleClearSettings = () => {
-    abortRef.current?.abort();
+  const clearConnectionSettings = useCallback(() => {
+    syncAbortRef.current?.abort();
     try {
       window.localStorage.removeItem(STORAGE_KEYS.WEB_APP_URL);
       window.localStorage.removeItem(STORAGE_KEYS.PASSCODE);
@@ -103,59 +176,384 @@ export default function App() {
     setWebAppUrl('');
     setPasscode('');
     setSavedSnapshot({ url: '', passcode: '' });
-    setPingState({ kind: 'idle' });
-    setSaveNotice('保存済みの接続設定を消去しました');
-  };
+    setLiveData({ items: [], locations: [], loadedOnce: false });
+    setSyncError(null);
+  }, []);
 
-  const handlePingTest = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    abortRef.current?.abort();
+  const syncFromGas = useCallback(
+    async (overrideConfig?: { url: string; passcode: string }) => {
+      const targetUrl = (overrideConfig?.url ?? webAppUrl).trim();
+      const targetPasscode = overrideConfig?.passcode ?? passcode;
 
-    const trimmedUrl = webAppUrl.trim();
-    setWebAppUrl(trimmedUrl);
-    persistToLocalStorage(trimmedUrl, passcode);
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    const startedAt = performance.now();
-    setPingState({ kind: 'loading' });
-
-    try {
-      const client = createGasClient({
-        webAppUrl: trimmedUrl,
-        passcode,
-      });
-      const res = await client.ping({ signal: controller.signal });
-      const elapsedSeconds = (performance.now() - startedAt) / 1000;
-      setPingState({
-        kind: 'success',
-        response: res,
-        elapsedSeconds,
-      });
-    } catch (err) {
-      const elapsedSeconds = (performance.now() - startedAt) / 1000;
-      if (err instanceof GasClientError) {
-        setPingState({
-          kind: 'error',
-          code: err.code,
-          message: err.message,
-          hint: err.hint,
-          elapsedSeconds,
-        });
-      } else {
-        setPingState({
-          kind: 'error',
-          code: 'UNKNOWN_ERROR',
-          message: err instanceof Error ? err.message : '不明なエラーが発生しました。',
-          elapsedSeconds,
-        });
+      if (!targetUrl || !targetPasscode.trim()) {
+        setActiveTab('settings');
+        showToast('info', 'GAS Web App URL とパスコードを設定してください');
+        return;
       }
+
+      syncAbortRef.current?.abort();
+      const controller = new AbortController();
+      syncAbortRef.current = controller;
+
+      const startedAt = performance.now();
+      setIsSyncing(true);
+      setSyncError(null);
+
+      try {
+        const client = createGasClient({
+          webAppUrl: targetUrl,
+          passcode: targetPasscode,
+        });
+        const res = await client.listAll({}, { signal: controller.signal });
+        const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+        setLiveData({
+          items: res.data.items,
+          locations: res.data.locations,
+          loadedOnce: true,
+          lastServerTime: res.data.server_time || res.server_time,
+        });
+        showToast(
+          'success',
+          `GAS から最新データを同期しました（${res.data.items.length} 件 / ${elapsed}s）`
+        );
+      } catch (err) {
+        if (err instanceof GasClientError && err.message.includes('キャンセル')) {
+          return;
+        }
+        if (err instanceof GasClientError) {
+          setSyncError({
+            code: err.code,
+            message: err.message,
+            hint: err.hint,
+          });
+        } else {
+          setSyncError({
+            code: 'SYNC_ERROR',
+            message:
+              err instanceof Error ? err.message : 'データ同期に失敗しました。',
+          });
+        }
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [webAppUrl, passcode, showToast]
+  );
+
+  // 初回または GAS モード切替時に設定済みであれば自動取得
+  useEffect(() => {
+    if (
+      !demoMode &&
+      !liveData.loadedOnce &&
+      savedSnapshot.url.trim() &&
+      savedSnapshot.passcode.trim()
+    ) {
+      void syncFromGas({
+        url: savedSnapshot.url,
+        passcode: savedSnapshot.passcode,
+      });
     }
+  }, [demoMode, liveData.loadedOnce, savedSnapshot, syncFromGas]);
+
+  useEffect(() => {
+    return () => {
+      syncAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleToggleDemoMode = useCallback(
+    (nextMode: boolean) => {
+      setDemoMode(nextMode);
+      setSyncError(null);
+      try {
+        window.localStorage.setItem(
+          DEMO_STORAGE_KEYS.ENABLED,
+          nextMode ? 'true' : 'false'
+        );
+      } catch {
+        // ignore
+      }
+      if (nextMode) {
+        setDemoData(loadDemoStateFromStorage());
+        showToast('info', 'デモデータモードを有効にしました');
+      } else {
+        showToast('info', 'GAS 本番通信モードに切り替えました');
+      }
+    },
+    [showToast]
+  );
+
+  const handleResetDemoData = useCallback(() => {
+    const fresh = resetDemoStateInStorage();
+    setDemoData(fresh);
+    showToast('success', 'デモデータを初期サンプル状態に戻しました');
+  }, [showToast]);
+
+  const handleTopBarReload = useCallback(async () => {
+    if (demoMode) {
+      setIsSyncing(true);
+      await sleep(220);
+      setDemoData(loadDemoStateFromStorage());
+      setIsSyncing(false);
+      showToast('info', 'デモデータを再読み込みしました');
+      return;
+    }
+    await syncFromGas();
+  }, [demoMode, syncFromGas, showToast]);
+
+  const getActiveClient = () =>
+    createGasClient({
+      webAppUrl: webAppUrl.trim(),
+      passcode,
+    });
+
+  // --- CRUD Handlers (Demo Mode & Live GAS Mode unified) ---
+
+  const handleSaveItem = async (payload: UpsertItemPayload) => {
+    const startedAt = performance.now();
+
+    if (demoMode) {
+      await sleep(200);
+      const nowIso = new Date().toISOString();
+      const colorsStr = Array.isArray(payload.colors)
+        ? serializeCsvTokens(payload.colors)
+        : (payload.colors ?? '');
+      const seasonsStr = Array.isArray(payload.seasons)
+        ? serializeCsvTokens(payload.seasons)
+        : (payload.seasons ?? '');
+
+      setDemoData((prev) => {
+        const existing = payload.id
+          ? prev.items.find((i) => i.id === payload.id)
+          : undefined;
+        const nextItem: Item = {
+          id: existing?.id ?? payload.id ?? generateLocalUuid(),
+          name: payload.name.trim(),
+          category: payload.category ?? '',
+          sub_category: payload.sub_category ?? '',
+          colors: colorsStr,
+          seasons: seasonsStr,
+          storage_type: payload.storage_type ?? 'hanger',
+          storage_box: payload.storage_box ?? '',
+          brand: payload.brand ?? '',
+          size_label: payload.size_label ?? '',
+          measurements_memo: payload.measurements_memo ?? '',
+          material_memo: payload.material_memo ?? '',
+          image_file_id: payload.image_file_id ?? existing?.image_file_id ?? '',
+          thumb_file_id: payload.thumb_file_id ?? existing?.thumb_file_id ?? '',
+          ai_tags_json:
+            typeof payload.ai_tags_json === 'string'
+              ? payload.ai_tags_json
+              : existing?.ai_tags_json ?? '{}',
+          status: payload.status ?? 'active',
+          created_at: existing?.created_at ?? nowIso,
+          updated_at: nowIso,
+        };
+
+        const nextItems = existing
+          ? prev.items.map((i) => (i.id === nextItem.id ? nextItem : i))
+          : [nextItem, ...prev.items];
+
+        saveDemoStateToStorage(nextItems, prev.locations);
+        return { ...prev, items: nextItems };
+      });
+
+      const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+      showToast(
+        'success',
+        `「${payload.name}」を保存しました（デモモード / ${elapsed}s）`
+      );
+      return;
+    }
+
+    const res = await getActiveClient().upsertItem(payload);
+    const saved = res.data.item;
+    setLiveData((prev) => {
+      const exists = prev.items.some((i) => i.id === saved.id);
+      const nextItems = exists
+        ? prev.items.map((i) => (i.id === saved.id ? saved : i))
+        : [saved, ...prev.items];
+      return {
+        ...prev,
+        items: nextItems,
+        lastServerTime: res.server_time,
+      };
+    });
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    showToast('success', `「${saved.name}」を保存しました（${elapsed}s）`);
   };
+
+  const handleArchiveItem = async (itemId: string) => {
+    const startedAt = performance.now();
+
+    if (demoMode) {
+      await sleep(200);
+      const nowIso = new Date().toISOString();
+      setDemoData((prev) => {
+        const nextItems = prev.items.map((item) =>
+          item.id === itemId
+            ? { ...item, status: 'archived' as const, updated_at: nowIso }
+            : item
+        );
+        saveDemoStateToStorage(nextItems, prev.locations);
+        return { ...prev, items: nextItems };
+      });
+      const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+      showToast(
+        'info',
+        `アイテムをアーカイブしました（デモモード / ${elapsed}s）`
+      );
+      return;
+    }
+
+    const res = await getActiveClient().deleteItem({ id: itemId, hard: false });
+    setLiveData((prev) => ({
+      ...prev,
+      items: prev.items.map((item) =>
+        item.id === itemId
+          ? {
+              ...item,
+              status: 'archived' as const,
+              updated_at: res.data.updated_at,
+            }
+          : item
+      ),
+      lastServerTime: res.server_time,
+    }));
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    showToast('info', `アイテムをアーカイブしました（${elapsed}s）`);
+  };
+
+  const handleBatchMove = async (payload: BatchMoveItemsPayload) => {
+    const startedAt = performance.now();
+    const destLabel = payload.storage_box
+      ? `${getStorageTypeLabel(payload.storage_type)} / ${payload.storage_box}`
+      : getStorageTypeLabel(payload.storage_type);
+
+    if (demoMode) {
+      await sleep(240);
+      const nowIso = new Date().toISOString();
+      let movedCount = 0;
+      setDemoData((prev) => {
+        const { nextItems, data } = applyLocalBatchMove(
+          prev.items,
+          payload,
+          nowIso
+        );
+        movedCount = data.updated_count;
+        saveDemoStateToStorage(nextItems, prev.locations);
+        return { ...prev, items: nextItems };
+      });
+      const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+      showToast(
+        'success',
+        `${movedCount || payload.item_ids.length} 件のアイテムを「${destLabel}」へ一括移動しました（${elapsed}s）`
+      );
+      return;
+    }
+
+    const res = await getActiveClient().batchMoveItems(payload);
+    setLiveData((prev) => {
+      const { nextItems } = applyLocalBatchMove(
+        prev.items,
+        payload,
+        res.data.updated_at
+      );
+      return {
+        ...prev,
+        items: nextItems,
+        lastServerTime: res.server_time,
+      };
+    });
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    showToast(
+      'success',
+      `${res.data.updated_count} 件のアイテムを「${destLabel}」へ一括移動しました（${elapsed}s）`
+    );
+  };
+
+  const handleSaveLocation = async (payload: UpsertLocationPayload) => {
+    const startedAt = performance.now();
+
+    if (demoMode) {
+      await sleep(200);
+      const nowIso = new Date().toISOString();
+      setDemoData((prev) => {
+        const existing = payload.id
+          ? prev.locations.find((l) => l.id === payload.id)
+          : undefined;
+        const nextLoc: Location = {
+          id: existing?.id ?? payload.id ?? generateLocalUuid(),
+          storage_type: payload.storage_type,
+          box_name: payload.box_name.trim(),
+          memo: (payload.memo ?? '').trim(),
+          updated_at: nowIso,
+        };
+        const nextLocations = existing
+          ? prev.locations.map((l) => (l.id === nextLoc.id ? nextLoc : l))
+          : [...prev.locations, nextLoc];
+
+        saveDemoStateToStorage(prev.items, nextLocations);
+        return { ...prev, locations: nextLocations };
+      });
+      const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+      showToast(
+        'success',
+        `収納場所「${payload.box_name}」を保存しました（デモモード / ${elapsed}s）`
+      );
+      return;
+    }
+
+    const res = await getActiveClient().upsertLocation(payload);
+    const saved = res.data.location;
+    setLiveData((prev) => {
+      const exists = prev.locations.some((l) => l.id === saved.id);
+      const nextLocations = exists
+        ? prev.locations.map((l) => (l.id === saved.id ? saved : l))
+        : [...prev.locations, saved];
+      return {
+        ...prev,
+        locations: nextLocations,
+        lastServerTime: res.server_time,
+      };
+    });
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    showToast('success', `収納場所「${saved.box_name}」を保存しました（${elapsed}s）`);
+  };
+
+  const handleDeleteLocation = async (locationId: string) => {
+    const startedAt = performance.now();
+
+    if (demoMode) {
+      await sleep(200);
+      setDemoData((prev) => {
+        const nextLocations = prev.locations.filter((l) => l.id !== locationId);
+        saveDemoStateToStorage(prev.items, nextLocations);
+        return { ...prev, locations: nextLocations };
+      });
+      const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+      showToast('info', `収納場所を削除しました（デモモード / ${elapsed}s）`);
+      return;
+    }
+
+    const res = await getActiveClient().deleteLocation({ id: locationId });
+    setLiveData((prev) => ({
+      ...prev,
+      locations: prev.locations.filter((l) => l.id !== locationId),
+      lastServerTime: res.server_time,
+    }));
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    showToast('info', `収納場所を削除しました（${elapsed}s）`);
+  };
+
+  const activeItems = demoMode ? demoData.items : liveData.items;
+  const activeLocations = demoMode ? demoData.locations : liveData.locations;
+  const needsConnectionSetup =
+    !demoMode && (!savedSnapshot.url.trim() || !savedSnapshot.passcode.trim());
 
   return (
     <div className="app-shell">
+      {/* トップアプリケーションバー */}
       <header className="app-header">
         <div className="app-header-inner">
           <div className="brand-group">
@@ -169,261 +567,381 @@ export default function App() {
             </span>
             <div>
               <h1 className="brand-title">HANGER</h1>
-              <p className="brand-subtitle">Personal Wardrobe &amp; Closet Sync</p>
+              <p className="brand-subtitle">Personal Wardrobe &amp; Storage</p>
             </div>
           </div>
-          <span className="step-tag">Step 0 接続設定</span>
+
+          {/* デスクトップ用ナビゲーションタブ */}
+          <nav className="desktop-nav" aria-label="メインナビゲーション">
+            <button
+              id="desktop-tab-closet"
+              type="button"
+              className={`desktop-nav-tab ${
+                activeTab === 'closet' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('closet')}
+              aria-current={activeTab === 'closet' ? 'page' : undefined}
+            >
+              クローゼット
+            </button>
+            <button
+              id="desktop-tab-storage"
+              type="button"
+              className={`desktop-nav-tab ${
+                activeTab === 'storage' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('storage')}
+              aria-current={activeTab === 'storage' ? 'page' : undefined}
+            >
+              収納マップ
+            </button>
+            <button
+              id="desktop-tab-settings"
+              type="button"
+              className={`desktop-nav-tab ${
+                activeTab === 'settings' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('settings')}
+              aria-current={activeTab === 'settings' ? 'page' : undefined}
+            >
+              設定
+            </button>
+          </nav>
+
+          {/* 右側ステータス＆同期リロードボタン */}
+          <div className="header-right-actions">
+            {demoMode && (
+              <button
+                type="button"
+                className="mode-indicator-pill is-demo"
+                onClick={() => setActiveTab('settings')}
+                title="クリックして設定画面を開く"
+              >
+                デモモード
+              </button>
+            )}
+
+            <button
+              id="header-sync-btn"
+              type="button"
+              className="btn-sync"
+              onClick={handleTopBarReload}
+              disabled={isSyncing}
+              aria-label="データを同期・再読み込み"
+            >
+              {isSyncing ? (
+                <>
+                  <span className="spinner" aria-hidden="true" />
+                  <span className="sync-elapsed-text">
+                    {syncElapsedSeconds.toFixed(1)}s
+                  </span>
+                </>
+              ) : (
+                <>
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                    <path d="M3 3v5h5" />
+                    <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                    <path d="M16 16h5v5" />
+                  </svg>
+                  <span className="sync-btn-label">同期</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </header>
 
+      {/* トースト通知 */}
+      {toast && (
+        <div
+          className={`app-toast is-${toast.kind}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span>{toast.message}</span>
+          <button
+            type="button"
+            className="toast-close-btn"
+            aria-label="通知を閉じる"
+            onClick={() => setToast(null)}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* メインコンテンツ領域 */}
       <main className="app-main">
-        <section className="surface-card" aria-labelledby="settings-heading">
-          <h2 id="settings-heading" className="card-heading">
-            GAS バックエンド接続設定
-          </h2>
-          <p className="card-description">
-            <code>hanger-db</code> にデプロイした Google Apps Script ウェブアプリの URL（末尾{' '}
-            <code>/exec</code>）とパスコードを設定します。入力内容は端末内の{' '}
-            <code>localStorage</code> にのみ保存されます。
-          </p>
+        {demoMode && activeTab !== 'settings' && (
+          <div className="demo-mode-inline-bar">
+            <span>
+              <strong>デモデータモード表示中:</strong>{' '}
+              サンプルのワードローブで検索・編集・衣替え移動をお試しいただけます。
+            </span>
+            <button
+              type="button"
+              className="btn-inline-link"
+              onClick={() => setActiveTab('settings')}
+            >
+              設定 / GAS接続へ →
+            </button>
+          </div>
+        )}
 
-          <form className="form-stack" onSubmit={handlePingTest} noValidate>
-            <div className="field-group">
-              <div className="field-label-row">
-                <label htmlFor="gas-url-input" className="field-label">
-                  GAS Web App URL
-                </label>
+        {!demoMode && syncError && activeTab !== 'settings' && (
+          <div className="status-banner is-error" role="alert">
+            <div className="status-header-row">
+              <div className="status-title">
+                <span>GAS 同期エラー</span>
+                <span className="error-code-badge">{syncError.code}</span>
               </div>
-              <input
-                id="gas-url-input"
-                type="url"
-                className="text-input"
-                placeholder="https://script.google.com/macros/s/.../exec"
-                value={webAppUrl}
-                onChange={(e) => {
-                  setWebAppUrl(e.target.value);
-                  setSaveNotice('');
-                }}
-                autoComplete="url"
-                spellCheck={false}
-              />
-              <p className="field-helper">
-                Apps Script の「新しいデプロイ」で発行されたウェブアプリ URL を貼り付けてください。
-              </p>
-            </div>
-
-            <div className="field-group">
-              <div className="field-label-row">
-                <label htmlFor="gas-passcode-input" className="field-label">
-                  Passcode (`API_PASSCODE`)
-                </label>
-              </div>
-              <div className="password-input-wrap">
-                <input
-                  id="gas-passcode-input"
-                  type={showPasscode ? 'text' : 'password'}
-                  className="text-input"
-                  placeholder="スクリプトプロパティに設定したパスコード"
-                  value={passcode}
-                  onChange={(e) => {
-                    setPasscode(e.target.value);
-                    setSaveNotice('');
-                  }}
-                  autoComplete="current-password"
-                />
-                <button
-                  id="toggle-passcode-btn"
-                  type="button"
-                  className="btn btn-toggle"
-                  onClick={() => setShowPasscode((prev) => !prev)}
-                  aria-pressed={showPasscode}
-                >
-                  {showPasscode ? '非表示' : '表示'}
-                </button>
-              </div>
-            </div>
-
-            <div className="action-bar">
               <div className="secondary-actions">
                 <button
-                  id="save-settings-btn"
                   type="button"
-                  className="btn btn-secondary"
-                  onClick={handleSaveSettings}
-                  disabled={pingState.kind === 'loading'}
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void syncFromGas()}
                 >
-                  設定を保存
+                  再試行
                 </button>
                 <button
-                  id="clear-settings-btn"
                   type="button"
-                  className="btn btn-ghost"
-                  onClick={handleClearSettings}
-                  disabled={pingState.kind === 'loading'}
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setActiveTab('settings')}
                 >
-                  クリア
+                  接続設定を確認
                 </button>
-                <span
-                  className={`save-feedback ${!isDirty && savedSnapshot.url ? 'is-saved' : ''}`}
-                  aria-live="polite"
-                >
-                  {saveNotice ||
-                    (isDirty
-                      ? '未保存の変更があります'
-                      : savedSnapshot.url
-                        ? '保存済み'
-                        : '未設定')}
-                </span>
               </div>
-
-              <button
-                id="ping-test-btn"
-                type="submit"
-                className="btn btn-primary"
-                disabled={pingState.kind === 'loading'}
-              >
-                {pingState.kind === 'loading' ? (
-                  <>
-                    <span className="spinner" aria-hidden="true" />
-                    <span>接続中... ({liveElapsedSeconds.toFixed(1)}s)</span>
-                  </>
-                ) : (
-                  <span>接続テスト (Ping)</span>
-                )}
-              </button>
             </div>
-          </form>
-        </section>
+            <p className="status-message">{syncError.message}</p>
+            {syncError.hint && <p className="status-hint">{syncError.hint}</p>}
+          </div>
+        )}
 
-        {pingState.kind !== 'idle' && (
-          <section className="surface-card" aria-live="polite">
-            <h2 className="card-heading">接続テスト結果</h2>
+        {activeTab === 'closet' && (
+          <ClosetView
+            items={activeItems}
+            locations={activeLocations}
+            needsConnectionSetup={needsConnectionSetup}
+            onOpenCreateItem={() =>
+              setItemModal({ open: true, mode: 'create' })
+            }
+            onOpenEditItem={(item) =>
+              setItemModal({ open: true, mode: 'edit', item })
+            }
+            onBatchMove={handleBatchMove}
+            onEnableDemoMode={() => handleToggleDemoMode(true)}
+            onOpenSettingsTab={() => setActiveTab('settings')}
+          />
+        )}
 
-            {pingState.kind === 'loading' && (
-              <div className="status-banner is-loading">
-                <div className="status-header-row">
-                  <div className="status-title">
-                    <span className="spinner" aria-hidden="true" />
-                    <span>GAS Web API へ Ping リクエストを送信しています...</span>
-                  </div>
-                  <span className="elapsed-pill">
-                    経過: {liveElapsedSeconds.toFixed(1)} 秒
-                  </span>
-                </div>
-                <p className="status-message">
-                  初回アクセス時（コールドスタート）は応答まで 2〜6 秒ほどかかる場合があります。
-                </p>
-              </div>
-            )}
+        {activeTab === 'storage' && (
+          <StorageMapView
+            items={activeItems}
+            locations={activeLocations}
+            needsConnectionSetup={needsConnectionSetup}
+            onOpenCreateLocation={(defaults) =>
+              setLocationModal({
+                open: true,
+                mode: 'create',
+                defaultStorageType: defaults?.storageType,
+                defaultBoxName: defaults?.boxName,
+              })
+            }
+            onOpenEditLocation={(location) =>
+              setLocationModal({
+                open: true,
+                mode: 'edit',
+                location,
+              })
+            }
+            onOpenCreateItemInBox={(storageType, storageBox) =>
+              setItemModal({
+                open: true,
+                mode: 'create',
+                defaultStorageType: storageType,
+                defaultStorageBox: storageBox,
+              })
+            }
+            onOpenEditItem={(item) =>
+              setItemModal({ open: true, mode: 'edit', item })
+            }
+            onEnableDemoMode={() => handleToggleDemoMode(true)}
+            onOpenSettingsTab={() => setActiveTab('settings')}
+          />
+        )}
 
-            {pingState.kind === 'error' && (
-              <div className="status-banner is-error">
-                <div className="status-header-row">
-                  <div className="status-title">
-                    <span>接続エラー</span>
-                    <span className="error-code-badge">{pingState.code}</span>
-                  </div>
-                  <span className="elapsed-pill">
-                    経過: {pingState.elapsedSeconds.toFixed(2)} 秒
-                  </span>
-                </div>
-                <p className="status-message">{pingState.message}</p>
-                {pingState.hint && <p className="status-hint">{pingState.hint}</p>}
-              </div>
-            )}
-
-            {pingState.kind === 'success' && (
-              <>
-                <div className="status-banner is-success">
-                  <div className="status-header-row">
-                    <div className="status-title">
-                      <span>接続成功 (status: {pingState.response.data.status})</span>
-                    </div>
-                    <span className="elapsed-pill">
-                      応答時間: {pingState.elapsedSeconds.toFixed(2)} 秒
-                    </span>
-                  </div>
-                  <p className="status-message">
-                    サーバー時刻: <code>{pingState.response.server_time}</code>
-                  </p>
-                </div>
-
-                <div className="readiness-section">
-                  <div className="readiness-box">
-                    <h3 className="readiness-box-title">
-                      Google Sheets 初期化状態 (`initSheets`)
-                    </h3>
-                    <ul className="check-list">
-                      {(['items', 'outfits', 'locations'] as const).map((sheetName) => {
-                        const ready = pingState.response.data.sheets[sheetName];
-                        return (
-                          <li key={sheetName} className="check-item">
-                            <span className="check-name">{sheetName}</span>
-                            <span className={`badge ${ready ? 'badge-ok' : 'badge-warn'}`}>
-                              {ready ? '作成済み' : '未作成'}
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-
-                  <div className="readiness-box">
-                    <h3 className="readiness-box-title">
-                      スクリプト プロパティ設定状態
-                    </h3>
-                    <ul className="check-list">
-                      {(
-                        [
-                          ['photo', 'PHOTO_FOLDER_ID'],
-                          ['thumb', 'THUMB_FOLDER_ID'],
-                          ['inbox', 'INBOX_FOLDER_ID'],
-                        ] as const
-                      ).map(([key, propLabel]) => {
-                        const configured =
-                          pingState.response.data.folders_configured[key];
-                        return (
-                          <li key={key} className="check-item">
-                            <span className="check-name">{propLabel}</span>
-                            <span
-                              className={`badge ${configured ? 'badge-ok' : 'badge-warn'}`}
-                            >
-                              {configured ? '設定済み' : '未設定'}
-                            </span>
-                          </li>
-                        );
-                      })}
-                      <li className="check-item">
-                        <span className="check-name">GEMINI_API_KEY</span>
-                        <span
-                          className={`badge ${
-                            pingState.response.data.gemini_configured
-                              ? 'badge-ok'
-                              : 'badge-neutral'
-                          }`}
-                        >
-                          {pingState.response.data.gemini_configured
-                            ? '設定済み'
-                            : '未設定 (Step 3〜)'}
-                        </span>
-                      </li>
-                    </ul>
-                  </div>
-                </div>
-
-                <details id="raw-json-details" className="raw-json-details">
-                  <summary className="raw-json-summary">
-                    レスポンス JSON を表示
-                  </summary>
-                  <pre className="raw-json-pre">
-                    {JSON.stringify(pingState.response, null, 2)}
-                  </pre>
-                </details>
-              </>
-            )}
-          </section>
+        {activeTab === 'settings' && (
+          <SettingsView
+            webAppUrl={webAppUrl}
+            passcode={passcode}
+            savedSnapshot={savedSnapshot}
+            demoMode={demoMode}
+            demoItemCount={demoData.items.length}
+            demoLocationCount={demoData.locations.length}
+            onChangeWebAppUrl={setWebAppUrl}
+            onChangePasscode={setPasscode}
+            onSaveConnectionSettings={persistConnectionSettings}
+            onClearConnectionSettings={clearConnectionSettings}
+            onToggleDemoMode={handleToggleDemoMode}
+            onResetDemoData={handleResetDemoData}
+            onSwitchToLiveAndSync={() => {
+              handleToggleDemoMode(false);
+              setActiveTab('closet');
+              void syncFromGas({
+                url: webAppUrl.trim(),
+                passcode,
+              });
+            }}
+          />
         )}
       </main>
+
+      {/* モバイル用ボトムナビゲーションバー */}
+      <nav className="mobile-bottom-nav" aria-label="モバイルナビゲーション">
+        <button
+          id="mobile-tab-closet"
+          type="button"
+          className={`mobile-nav-item ${
+            activeTab === 'closet' ? 'is-active' : ''
+          }`}
+          onClick={() => setActiveTab('closet')}
+          aria-current={activeTab === 'closet' ? 'page' : undefined}
+        >
+          <svg
+            width="22"
+            height="22"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 6a2 2 0 1 0-2-2" />
+            <path d="M12 6v2l8.5 5.2A1.8 1.8 0 0 1 19.6 16H4.4a1.8 1.8 0 0 1-.9-2.8L12 8" />
+            <path d="M5 16v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3" />
+          </svg>
+          <span>クローゼット</span>
+        </button>
+
+        <button
+          id="mobile-tab-storage"
+          type="button"
+          className={`mobile-nav-item ${
+            activeTab === 'storage' ? 'is-active' : ''
+          }`}
+          onClick={() => setActiveTab('storage')}
+          aria-current={activeTab === 'storage' ? 'page' : undefined}
+        >
+          <svg
+            width="22"
+            height="22"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="4" width="18" height="7" rx="1.5" />
+            <rect x="3" y="13" width="18" height="7" rx="1.5" />
+            <line x1="10" y1="7.5" x2="14" y2="7.5" />
+            <line x1="10" y1="16.5" x2="14" y2="16.5" />
+          </svg>
+          <span>収納マップ</span>
+        </button>
+
+        <button
+          id="mobile-tab-settings"
+          type="button"
+          className={`mobile-nav-item ${
+            activeTab === 'settings' ? 'is-active' : ''
+          }`}
+          onClick={() => setActiveTab('settings')}
+          aria-current={activeTab === 'settings' ? 'page' : undefined}
+        >
+          <svg
+            width="22"
+            height="22"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <line x1="4" y1="6" x2="20" y2="6" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <line x1="4" y1="18" x2="20" y2="18" />
+            <circle cx="9" cy="6" r="2" fill="currentColor" />
+            <circle cx="15" cy="12" r="2" fill="currentColor" />
+            <circle cx="10" cy="18" r="2" fill="currentColor" />
+          </svg>
+          <span>設定</span>
+        </button>
+      </nav>
+
+      {/* アイテム追加・編集モーダル */}
+      {itemModal.open && (
+        <ItemFormModal
+          mode={itemModal.mode}
+          item={itemModal.mode === 'edit' ? itemModal.item : null}
+          defaultStorageType={
+            itemModal.mode === 'create'
+              ? itemModal.defaultStorageType
+              : undefined
+          }
+          defaultStorageBox={
+            itemModal.mode === 'create'
+              ? itemModal.defaultStorageBox
+              : undefined
+          }
+          locations={activeLocations}
+          allItems={activeItems}
+          onSave={handleSaveItem}
+          onArchive={itemModal.mode === 'edit' ? handleArchiveItem : undefined}
+          onClose={() => setItemModal({ open: false })}
+        />
+      )}
+
+      {/* 収納場所追加・編集モーダル */}
+      {locationModal.open && (
+        <LocationFormModal
+          mode={locationModal.mode}
+          location={
+            locationModal.mode === 'edit' ? locationModal.location : null
+          }
+          defaultStorageType={
+            locationModal.mode === 'create'
+              ? locationModal.defaultStorageType
+              : undefined
+          }
+          defaultBoxName={
+            locationModal.mode === 'create'
+              ? locationModal.defaultBoxName
+              : undefined
+          }
+          onSave={handleSaveLocation}
+          onDelete={
+            locationModal.mode === 'edit' ? handleDeleteLocation : undefined
+          }
+          onClose={() => setLocationModal({ open: false })}
+        />
+      )}
     </div>
   );
 }
