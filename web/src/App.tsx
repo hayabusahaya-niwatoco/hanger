@@ -39,11 +39,21 @@ import type {
   WardrobeItemSummary,
 } from './types/models.ts';
 import { applyLocalBatchMove } from './utils/batchMove.ts';
-import { serializeCsvTokens } from './utils/closetFilter.ts';
+import {
+  DEFAULT_CLOSET_FILTER,
+  serializeCsvTokens,
+  type ClosetFilterState,
+} from './utils/closetFilter.ts';
 import type {
   DualCompressedResult,
   EncodedImageAsset,
 } from './utils/imagePipeline.ts';
+import {
+  clearWardrobeCache,
+  formatSyncedAt,
+  loadWardrobeCache,
+  saveWardrobeCache,
+} from './utils/localCache.ts';
 
 export type PrimaryTab =
   | 'closet'
@@ -108,6 +118,9 @@ interface ToastState {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<PrimaryTab>('closet');
+  const [closetFilter, setClosetFilter] = useState<ClosetFilterState>(
+    DEFAULT_CLOSET_FILTER
+  );
 
   const [webAppUrl, setWebAppUrl] = useState<string>(() =>
     readInitialStorage(STORAGE_KEYS.WEB_APP_URL)
@@ -127,6 +140,11 @@ export default function App() {
     readInitialDemoMode(Boolean(readInitialStorage(STORAGE_KEYS.WEB_APP_URL).trim()))
   );
 
+  const [isOnline, setIsOnline] = useState<boolean>(() => {
+    if (typeof navigator === 'undefined') return true;
+    return navigator.onLine !== false;
+  });
+
   const [demoData, setDemoData] = useState<{
     items: Item[];
     outfits: Outfit[];
@@ -138,12 +156,32 @@ export default function App() {
     outfits: Outfit[];
     locations: Location[];
     loadedOnce: boolean;
+    hydratedFromCache: boolean;
+    lastSyncedAt?: string;
     lastServerTime?: string;
-  }>({
-    items: [],
-    outfits: [],
-    locations: [],
-    loadedOnce: false,
+  }>(() => {
+    const initialUrl = readInitialStorage(STORAGE_KEYS.WEB_APP_URL).trim();
+    const cached = loadWardrobeCache({
+      expectedSourceUrl: initialUrl || undefined,
+    });
+    if (cached) {
+      return {
+        items: cached.items,
+        outfits: cached.outfits,
+        locations: cached.locations,
+        loadedOnce: false,
+        hydratedFromCache: true,
+        lastSyncedAt: cached.synced_at,
+        lastServerTime: cached.server_time,
+      };
+    }
+    return {
+      items: [],
+      outfits: [],
+      locations: [],
+      loadedOnce: false,
+      hydratedFromCache: false,
+    };
   });
 
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
@@ -161,6 +199,7 @@ export default function App() {
 
   const syncAbortRef = useRef<AbortController | null>(null);
   const syncElapsedSeconds = useElapsedSeconds(isSyncing);
+  const isOfflineReadOnly = !demoMode && !isOnline;
 
   const showToast = useCallback(
     (kind: ToastState['kind'], message: string) => {
@@ -171,12 +210,70 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleOnline = () => {
+      setIsOnline(true);
+      showToast('info', 'オンラインに復帰しました');
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [showToast]);
+
+  useEffect(() => {
     if (!toast) return undefined;
     const timer = window.setTimeout(() => {
       setToast((prev) => (prev?.id === toast.id ? null : prev));
     }, 4000);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  const updateLiveDataAndCache = useCallback(
+    (
+      updater: (prev: {
+        items: Item[];
+        outfits: Outfit[];
+        locations: Location[];
+        loadedOnce: boolean;
+        hydratedFromCache: boolean;
+        lastSyncedAt?: string;
+        lastServerTime?: string;
+      }) => {
+        items: Item[];
+        outfits: Outfit[];
+        locations: Location[];
+        loadedOnce: boolean;
+        hydratedFromCache: boolean;
+        lastSyncedAt?: string;
+        lastServerTime?: string;
+      },
+      sourceUrlOverride?: string
+    ) => {
+      setLiveData((prev) => {
+        const next = updater(prev);
+        const syncedAt = next.lastSyncedAt ?? new Date().toISOString();
+        saveWardrobeCache({
+          items: next.items,
+          outfits: next.outfits,
+          locations: next.locations,
+          synced_at: syncedAt,
+          server_time: next.lastServerTime,
+          source_url: sourceUrlOverride ?? savedSnapshot.url,
+        });
+        return {
+          ...next,
+          lastSyncedAt: syncedAt,
+        };
+      });
+    },
+    [savedSnapshot.url]
+  );
 
   const persistConnectionSettings = useCallback(
     (nextUrl: string, nextPasscode: string): boolean => {
@@ -200,15 +297,40 @@ export default function App() {
     } catch {
       // ignore storage errors
     }
+    clearWardrobeCache();
     setWebAppUrl('');
     setPasscode('');
     setSavedSnapshot({ url: '', passcode: '' });
-    setLiveData({ items: [], outfits: [], locations: [], loadedOnce: false });
+    setLiveData({
+      items: [],
+      outfits: [],
+      locations: [],
+      loadedOnce: false,
+      hydratedFromCache: false,
+    });
     setSyncError(null);
   }, []);
 
+  const handleClearLiveCache = useCallback(() => {
+    clearWardrobeCache();
+    setLiveData((prev) => ({
+      ...prev,
+      hydratedFromCache: false,
+      lastSyncedAt: undefined,
+    }));
+    showToast('info', '端末内のオフライン閲覧キャッシュを削除しました');
+  }, [showToast]);
+
   const syncFromGas = useCallback(
     async (overrideConfig?: { url: string; passcode: string }) => {
+      if (!isOnline) {
+        showToast(
+          'info',
+          'オフライン中のため同期できません。オンライン復帰後に再試行してください。'
+        );
+        return;
+      }
+
       const targetUrl = (overrideConfig?.url ?? webAppUrl).trim();
       const targetPasscode = overrideConfig?.passcode ?? passcode;
 
@@ -233,12 +355,24 @@ export default function App() {
         });
         const res = await client.listAll({}, { signal: controller.signal });
         const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+        const syncedAt = new Date().toISOString();
+        const serverTime = res.data.server_time || res.server_time;
+        saveWardrobeCache({
+          items: res.data.items,
+          outfits: res.data.outfits,
+          locations: res.data.locations,
+          synced_at: syncedAt,
+          server_time: serverTime,
+          source_url: targetUrl,
+        });
         setLiveData({
           items: res.data.items,
           outfits: res.data.outfits,
           locations: res.data.locations,
           loadedOnce: true,
-          lastServerTime: res.data.server_time || res.server_time,
+          hydratedFromCache: false,
+          lastSyncedAt: syncedAt,
+          lastServerTime: serverTime,
         });
         showToast(
           'success',
@@ -265,13 +399,14 @@ export default function App() {
         setIsSyncing(false);
       }
     },
-    [webAppUrl, passcode, showToast]
+    [isOnline, webAppUrl, passcode, showToast]
   );
 
-  // 初回または GAS モード切替時に設定済みであれば自動取得
+  // 初回起動・GAS モード切替・オンライン復帰時にバックグラウンド同期を実行
   useEffect(() => {
     if (
       !demoMode &&
+      isOnline &&
       !liveData.loadedOnce &&
       savedSnapshot.url.trim() &&
       savedSnapshot.passcode.trim()
@@ -281,7 +416,7 @@ export default function App() {
         passcode: savedSnapshot.passcode,
       });
     }
-  }, [demoMode, liveData.loadedOnce, savedSnapshot, syncFromGas]);
+  }, [demoMode, isOnline, liveData.loadedOnce, savedSnapshot, syncFromGas]);
 
   useEffect(() => {
     return () => {
@@ -305,10 +440,28 @@ export default function App() {
         setDemoData(loadDemoStateFromStorage());
         showToast('info', 'デモデータモードを有効にしました');
       } else {
+        const cached = loadWardrobeCache({
+          expectedSourceUrl: savedSnapshot.url.trim() || undefined,
+        });
+        if (cached) {
+          setLiveData((prev) =>
+            prev.loadedOnce
+              ? prev
+              : {
+                  items: cached.items,
+                  outfits: cached.outfits,
+                  locations: cached.locations,
+                  loadedOnce: false,
+                  hydratedFromCache: true,
+                  lastSyncedAt: cached.synced_at,
+                  lastServerTime: cached.server_time,
+                }
+          );
+        }
         showToast('info', 'GAS 本番通信モードに切り替えました');
       }
     },
-    [showToast]
+    [savedSnapshot.url, showToast]
   );
 
   const handleResetDemoData = useCallback(() => {
@@ -328,6 +481,33 @@ export default function App() {
     }
     await syncFromGas();
   }, [demoMode, syncFromGas, showToast]);
+
+  const handleDrillDownFromAnalytics = useCallback(
+    (filterPatch: Partial<ClosetFilterState>, label?: string) => {
+      setClosetFilter({
+        ...DEFAULT_CLOSET_FILTER,
+        ...filterPatch,
+      });
+      setActiveTab('closet');
+      if (label) {
+        showToast('info', `「${label}」でクローゼットを絞り込みました`);
+      }
+      try {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch {
+        // ignore in non-browser test environments
+      }
+    },
+    [showToast]
+  );
+
+  const assertOnlineForLiveWrite = () => {
+    if (!demoMode && !isOnline) {
+      throw new Error(
+        'オフライン中のため保存・変更できません。オンライン復帰後に再度お試しください。'
+      );
+    }
+  };
 
   const getActiveClient = () =>
     createGasClient({
@@ -394,9 +574,10 @@ export default function App() {
       return;
     }
 
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().upsertItem(payload);
     const saved = res.data.item;
-    setLiveData((prev) => {
+    updateLiveDataAndCache((prev) => {
       const exists = prev.items.some((i) => i.id === saved.id);
       const nextItems = exists
         ? prev.items.map((i) => (i.id === saved.id ? saved : i))
@@ -404,6 +585,7 @@ export default function App() {
       return {
         ...prev,
         items: nextItems,
+        lastSyncedAt: new Date().toISOString(),
         lastServerTime: res.server_time,
       };
     });
@@ -434,8 +616,9 @@ export default function App() {
       return;
     }
 
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().deleteItem({ id: itemId, hard: false });
-    setLiveData((prev) => ({
+    updateLiveDataAndCache((prev) => ({
       ...prev,
       items: prev.items.map((item) =>
         item.id === itemId
@@ -446,6 +629,7 @@ export default function App() {
             }
           : item
       ),
+      lastSyncedAt: new Date().toISOString(),
       lastServerTime: res.server_time,
     }));
     const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -480,8 +664,9 @@ export default function App() {
       return;
     }
 
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().batchMoveItems(payload);
-    setLiveData((prev) => {
+    updateLiveDataAndCache((prev) => {
       const { nextItems } = applyLocalBatchMove(
         prev.items,
         payload,
@@ -490,6 +675,7 @@ export default function App() {
       return {
         ...prev,
         items: nextItems,
+        lastSyncedAt: new Date().toISOString(),
         lastServerTime: res.server_time,
       };
     });
@@ -532,9 +718,10 @@ export default function App() {
       return;
     }
 
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().upsertLocation(payload);
     const saved = res.data.location;
-    setLiveData((prev) => {
+    updateLiveDataAndCache((prev) => {
       const exists = prev.locations.some((l) => l.id === saved.id);
       const nextLocations = exists
         ? prev.locations.map((l) => (l.id === saved.id ? saved : l))
@@ -542,6 +729,7 @@ export default function App() {
       return {
         ...prev,
         locations: nextLocations,
+        lastSyncedAt: new Date().toISOString(),
         lastServerTime: res.server_time,
       };
     });
@@ -564,10 +752,12 @@ export default function App() {
       return;
     }
 
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().deleteLocation({ id: locationId });
-    setLiveData((prev) => ({
+    updateLiveDataAndCache((prev) => ({
       ...prev,
       locations: prev.locations.filter((l) => l.id !== locationId),
+      lastSyncedAt: new Date().toISOString(),
       lastServerTime: res.server_time,
     }));
     const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -590,6 +780,7 @@ export default function App() {
       });
     }
 
+    assertOnlineForLiveWrite();
     const client = getActiveClient();
     if (params.base64Data) {
       const res = await client.analyzeImage({
@@ -620,6 +811,7 @@ export default function App() {
       };
     }
 
+    assertOnlineForLiveWrite();
     const client = getActiveClient();
     // LockService 競合を避けるため photo -> thumb の順で直列アップロード
     const photoRes = await client.uploadImage({
@@ -646,6 +838,7 @@ export default function App() {
       await sleep(220);
       return loadPendingDemoInboxFiles();
     }
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().listInbox();
     return res.data.files;
   };
@@ -667,6 +860,7 @@ export default function App() {
       return;
     }
 
+    assertOnlineForLiveWrite();
     const client = getActiveClient();
     const importRes = await client.importInboxFile({
       file_id: params.file.file_id,
@@ -734,9 +928,10 @@ export default function App() {
       return savedOutfit;
     }
 
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().upsertOutfit(payload);
     const saved = res.data.outfit;
-    setLiveData((prev) => {
+    updateLiveDataAndCache((prev) => {
       const exists = prev.outfits.some((o) => o.id === saved.id);
       const nextOutfits = exists
         ? prev.outfits.map((o) => (o.id === saved.id ? saved : o))
@@ -744,6 +939,7 @@ export default function App() {
       return {
         ...prev,
         outfits: nextOutfits,
+        lastSyncedAt: new Date().toISOString(),
         lastServerTime: res.server_time,
       };
     });
@@ -770,10 +966,12 @@ export default function App() {
       return;
     }
 
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().deleteOutfit({ id: outfitId });
-    setLiveData((prev) => ({
+    updateLiveDataAndCache((prev) => ({
       ...prev,
       outfits: prev.outfits.filter((o) => o.id !== outfitId),
+      lastSyncedAt: new Date().toISOString(),
       lastServerTime: res.server_time,
     }));
     const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -787,6 +985,7 @@ export default function App() {
       await sleep(420);
       return resolveDemoOutfitSuggestions(payload);
     }
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().suggestOutfits(payload);
     return res.data;
   };
@@ -808,6 +1007,7 @@ export default function App() {
         presetId: params.presetId,
       });
     }
+    assertOnlineForLiveWrite();
     const res = await getActiveClient().diagnosePurchase({
       base64_data: params.base64Data,
       mime_type: params.mimeType,
@@ -915,13 +1115,28 @@ export default function App() {
               </button>
             )}
 
+            {!demoMode && liveData.lastSyncedAt && (
+              <span
+                id="header-last-synced"
+                className="last-synced-caption"
+                title={`最終同期: ${formatSyncedAt(liveData.lastSyncedAt)}`}
+              >
+                最終同期: {formatSyncedAt(liveData.lastSyncedAt)}
+              </span>
+            )}
+
             <button
               id="header-sync-btn"
               type="button"
               className="btn-sync"
               onClick={handleTopBarReload}
-              disabled={isSyncing}
+              disabled={isSyncing || isOfflineReadOnly}
               aria-label="データを同期・再読み込み"
+              title={
+                isOfflineReadOnly
+                  ? 'オフライン中のため同期できません'
+                  : '最新データを同期'
+              }
             >
               {isSyncing ? (
                 <>
@@ -977,6 +1192,30 @@ export default function App() {
 
       {/* メインコンテンツ領域 */}
       <main className="app-main">
+        {!isOnline && (
+          <div
+            id="offline-status-banner"
+            className="offline-status-banner"
+            role="status"
+            aria-live="polite"
+          >
+            <span className="offline-dot" aria-hidden="true" />
+            <div className="offline-banner-copy">
+              <strong>オフライン表示中</strong>
+              <span>
+                {demoMode
+                  ? '（デモデータモードのため端末内で引き続き操作できます）'
+                  : ' — 最後に同期したワードローブを閲覧できます。新規登録・編集・AI診断などの書き込み操作はオンライン復帰後に利用できます。'}
+              </span>
+              {!demoMode && liveData.lastSyncedAt && (
+                <span className="offline-synced-pill">
+                  最終同期: {formatSyncedAt(liveData.lastSyncedAt)}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
         {demoMode && activeTab !== 'settings' && (
           <div className="demo-mode-inline-bar">
             <span>
@@ -1005,6 +1244,7 @@ export default function App() {
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={() => void syncFromGas()}
+                  disabled={isOfflineReadOnly}
                 >
                   再試行
                 </button>
@@ -1027,6 +1267,9 @@ export default function App() {
             items={activeItems}
             locations={activeLocations}
             needsConnectionSetup={needsConnectionSetup}
+            filter={closetFilter}
+            onChangeFilter={setClosetFilter}
+            isOfflineReadOnly={isOfflineReadOnly}
             onOpenCreateItem={() =>
               setItemModal({ open: true, mode: 'create' })
             }
@@ -1042,8 +1285,10 @@ export default function App() {
         {activeTab === 'storage' && (
           <StorageMapView
             items={activeItems}
+            outfits={activeOutfits}
             locations={activeLocations}
             needsConnectionSetup={needsConnectionSetup}
+            isOfflineReadOnly={isOfflineReadOnly}
             onOpenCreateLocation={(defaults) =>
               setLocationModal({
                 open: true,
@@ -1067,9 +1312,13 @@ export default function App() {
                 defaultStorageBox: storageBox,
               })
             }
+            onOpenCreateItem={() =>
+              setItemModal({ open: true, mode: 'create' })
+            }
             onOpenEditItem={(item) =>
               setItemModal({ open: true, mode: 'edit', item })
             }
+            onDrillDownToCloset={handleDrillDownFromAnalytics}
             onEnableDemoMode={() => handleToggleDemoMode(true)}
             onOpenSettingsTab={() => setActiveTab('settings')}
           />
@@ -1081,6 +1330,7 @@ export default function App() {
             locations={activeLocations}
             demoMode={demoMode}
             needsConnectionSetup={needsConnectionSetup}
+            isOfflineReadOnly={isOfflineReadOnly}
             onAnalyzeImage={handleAnalyzeImage}
             onUploadDualImages={handleUploadDualImages}
             onSaveItem={handleSaveItem}
@@ -1098,6 +1348,7 @@ export default function App() {
             outfits={activeOutfits}
             demoMode={demoMode}
             needsConnectionSetup={needsConnectionSetup}
+            isOfflineReadOnly={isOfflineReadOnly}
             onSuggestOutfits={handleSuggestOutfits}
             onDiagnosePurchase={handleDiagnosePurchase}
             onSaveOutfit={handleSaveOutfit}
@@ -1120,6 +1371,10 @@ export default function App() {
             demoItemCount={demoData.items.length}
             demoOutfitCount={demoData.outfits.length}
             demoLocationCount={demoData.locations.length}
+            isOfflineReadOnly={isOfflineReadOnly}
+            lastSyncedAt={liveData.lastSyncedAt}
+            cachedItemCount={liveData.items.length}
+            onClearLiveCache={handleClearLiveCache}
             onChangeWebAppUrl={setWebAppUrl}
             onChangePasscode={setPasscode}
             onSaveConnectionSettings={persistConnectionSettings}
@@ -1294,6 +1549,7 @@ export default function App() {
           }
           locations={activeLocations}
           allItems={activeItems}
+          isOfflineReadOnly={isOfflineReadOnly}
           onSave={handleSaveItem}
           onArchive={itemModal.mode === 'edit' ? handleArchiveItem : undefined}
           onUploadDualImages={handleUploadDualImages}

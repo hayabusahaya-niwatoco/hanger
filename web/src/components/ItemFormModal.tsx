@@ -66,6 +66,7 @@ export interface ItemFormModalProps {
     fileId?: string;
     filename?: string;
   }) => Promise<AnalyzeImageData>;
+  isOfflineReadOnly?: boolean;
   onClose: () => void;
 }
 
@@ -92,6 +93,7 @@ export function ItemFormModal({
   onArchive,
   onUploadDualImages,
   onAnalyzeImage,
+  isOfflineReadOnly = false,
   onClose,
 }: ItemFormModalProps) {
   const initialDraft = useMemo(
@@ -1099,6 +1101,12 @@ export function ItemFormModal({
           )}
         </form>
 
+        {isOfflineReadOnly && (
+          <div className="modal-offline-notice" role="status">
+            オフライン閲覧モードのため、詳細・実寸の確認のみ可能です（保存・アーカイブはオンライン復帰後に利用できます）。
+          </div>
+        )}
+
         <div className="modal-footer">
           <div className="modal-footer-left">
             {mode === 'edit' && item && onArchive && item.status !== 'archived' && !confirmArchiveOpen && (
@@ -1107,7 +1115,7 @@ export function ItemFormModal({
                 type="button"
                 className="btn btn-ghost-danger"
                 onClick={() => setConfirmArchiveOpen(true)}
-                disabled={isBusyAny}
+                disabled={isBusyAny || isOfflineReadOnly}
               >
                 手放す（アーカイブ）
               </button>
@@ -1121,14 +1129,14 @@ export function ItemFormModal({
               onClick={() => attemptClose('cancel_button')}
               disabled={isBusyAny}
             >
-              キャンセル
+              {isOfflineReadOnly ? '閉じる' : 'キャンセル'}
             </button>
             <button
               id="item-modal-save-btn"
               type="submit"
               form="item-edit-form"
               className="btn btn-primary"
-              disabled={isBusyAny}
+              disabled={isBusyAny || isOfflineReadOnly}
             >
               {busyKind === 'saving' ? (
                 <>

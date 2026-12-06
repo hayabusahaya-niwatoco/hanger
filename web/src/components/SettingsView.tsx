@@ -19,6 +19,8 @@ export type PingViewState =
       elapsedSeconds: number;
     };
 
+import { formatSyncedAt } from '../utils/localCache.ts';
+
 export interface SettingsViewProps {
   webAppUrl: string;
   passcode: string;
@@ -27,6 +29,10 @@ export interface SettingsViewProps {
   demoItemCount: number;
   demoOutfitCount?: number;
   demoLocationCount: number;
+  isOfflineReadOnly?: boolean;
+  lastSyncedAt?: string;
+  cachedItemCount?: number;
+  onClearLiveCache?: () => void;
   onChangeWebAppUrl: (url: string) => void;
   onChangePasscode: (passcode: string) => void;
   onSaveConnectionSettings: (url: string, passcode: string) => boolean;
@@ -44,6 +50,10 @@ export function SettingsView({
   demoItemCount,
   demoOutfitCount,
   demoLocationCount,
+  isOfflineReadOnly = false,
+  lastSyncedAt,
+  cachedItemCount = 0,
+  onClearLiveCache,
   onChangeWebAppUrl,
   onChangePasscode,
   onSaveConnectionSettings,
@@ -295,7 +305,7 @@ export function SettingsView({
               id="ping-test-btn"
               type="submit"
               className="btn btn-primary"
-              disabled={pingState.kind === 'loading'}
+              disabled={pingState.kind === 'loading' || isOfflineReadOnly}
             >
               {pingState.kind === 'loading' ? (
                 <>
@@ -308,6 +318,32 @@ export function SettingsView({
             </button>
           </div>
         </form>
+
+        {!demoMode && (
+          <div className="cache-status-strip">
+            <span className="cache-status-text">
+              オフライン閲覧キャッシュ:{' '}
+              {lastSyncedAt ? (
+                <>
+                  <strong>最終同期 {formatSyncedAt(lastSyncedAt)}</strong>（
+                  {cachedItemCount} 件保持）
+                </>
+              ) : (
+                '未作成（初回同期後に自動保存されます）'
+              )}
+            </span>
+            {lastSyncedAt && onClearLiveCache && (
+              <button
+                id="clear-live-cache-btn"
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={onClearLiveCache}
+              >
+                キャッシュを削除
+              </button>
+            )}
+          </div>
+        )}
       </section>
 
       {pingState.kind !== 'idle' && (

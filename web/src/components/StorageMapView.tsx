@@ -6,8 +6,11 @@ import {
   getSubCategoryLabel,
   STORAGE_TYPE_META,
 } from '../constants/wardrobe.ts';
-import type { Item, Location, StorageType } from '../types/models.ts';
-import { parseCsvTokens } from '../utils/closetFilter.ts';
+import type { Item, Location, Outfit, StorageType } from '../types/models.ts';
+import {
+  parseCsvTokens,
+  type ClosetFilterState,
+} from '../utils/closetFilter.ts';
 import {
   buildStorageMapGroups,
   filterItemsInStorageBox,
@@ -15,34 +18,51 @@ import {
   type SelectedStorageBox,
   type StorageBoxGroup,
 } from '../utils/storageMap.ts';
+import { AnalyticsView } from './AnalyticsView.tsx';
 import { GarmentThumbnail } from './GarmentThumbnail.tsx';
+
+export type StorageSubMode = 'map' | 'analytics';
 
 export interface StorageMapViewProps {
   items: readonly Item[];
+  outfits?: readonly Outfit[];
   locations: readonly Location[];
   needsConnectionSetup: boolean;
+  initialSubMode?: StorageSubMode;
+  isOfflineReadOnly?: boolean;
   onOpenCreateLocation: (defaults?: {
     storageType?: StorageType;
     boxName?: string;
   }) => void;
   onOpenEditLocation: (location: Location) => void;
   onOpenCreateItemInBox: (storageType: StorageType, storageBox: string) => void;
+  onOpenCreateItem?: () => void;
   onOpenEditItem: (item: Item) => void;
+  onDrillDownToCloset?: (
+    filterPatch: Partial<ClosetFilterState>,
+    label?: string
+  ) => void;
   onEnableDemoMode: () => void;
   onOpenSettingsTab: () => void;
 }
 
 export function StorageMapView({
   items,
+  outfits = [],
   locations,
   needsConnectionSetup,
+  initialSubMode = 'map',
+  isOfflineReadOnly = false,
   onOpenCreateLocation,
   onOpenEditLocation,
   onOpenCreateItemInBox,
+  onOpenCreateItem,
   onOpenEditItem,
+  onDrillDownToCloset,
   onEnableDemoMode,
   onOpenSettingsTab,
 }: StorageMapViewProps) {
+  const [subMode, setSubMode] = useState<StorageSubMode>(initialSubMode);
   const [selectedBox, setSelectedBox] = useState<SelectedStorageBox | null>(null);
 
   const sections = useMemo(
@@ -79,7 +99,7 @@ export function StorageMapView({
           GAS 接続設定またはデモモードを選択してください
         </h2>
         <p className="onboarding-desc">
-          収納マップを表示するには、デモデータモードを有効にするか、設定タブから GAS Web API を接続してください。
+          収納マップ・ワードローブ分析を表示するには、デモデータモードを有効にするか、設定タブから GAS Web API を接続してください。
         </p>
         <div className="onboarding-actions">
           <button
@@ -101,8 +121,8 @@ export function StorageMapView({
     );
   }
 
-  // ボックス詳細（ドリルダウン一覧表示）
-  if (selectedBox) {
+  // ボックス詳細（収納マップのドリルダウン一覧表示）
+  if (subMode === 'map' && selectedBox) {
     const storageLabel = getStorageTypeLabel(selectedBox.storageType);
     const displayBoxName =
       selectedBox.boxName.trim() || UNASSIGNED_BOX_LABEL;
@@ -150,6 +170,7 @@ export function StorageMapView({
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={() => onOpenEditLocation(matchedLocation)}
+                  disabled={isOfflineReadOnly}
                 >
                   場所・メモを編集
                 </button>
@@ -164,6 +185,7 @@ export function StorageMapView({
                         boxName: selectedBox.boxName,
                       })
                     }
+                    disabled={isOfflineReadOnly}
                   >
                     収納場所マスタに登録
                   </button>
@@ -178,6 +200,7 @@ export function StorageMapView({
                     selectedBox.boxName
                   )
                 }
+                disabled={isOfflineReadOnly}
               >
                 ＋ この場所に服を追加
               </button>
@@ -205,6 +228,7 @@ export function StorageMapView({
                     selectedBox.boxName
                   )
                 }
+                disabled={isOfflineReadOnly}
               >
                 ＋ この場所にアイテムを追加
               </button>
@@ -277,91 +301,156 @@ export function StorageMapView({
     );
   }
 
-  // 収納マップ全体俯瞰ビュー
+  // 収納マップ & ワードローブ分析（セグメントサブタブ切替）
   return (
     <div className="storage-map-view">
-      <section className="storage-overview-header">
-        <div className="storage-overview-titles">
-          <h2 className="section-page-title">収納マップ</h2>
-          <p className="section-page-subtitle">
-            ハンガー・衣装ケース・衣替えクリアケースごとの保管数と中身を俯瞰できます
-          </p>
+      {/* ヘッダー & サブタブ切替（ボトムナビ5タブを維持しつつ1タップで分析へ） */}
+      <section className="surface-card storage-mode-header-card">
+        <div className="storage-header-top">
+          <div>
+            <h2 className="section-page-title">
+              {subMode === 'map' ? '収納マップ' : 'ワードローブ分析'}
+            </h2>
+            <p className="section-page-subtitle">
+              {subMode === 'map'
+                ? 'ハンガー・衣装ケース・衣替えクリアケースごとの保管数と中身を俯瞰できます'
+                : '手持ちアイテムのカラー傾向・カテゴリ内訳・季節カバー率・収納分布を可視化します'}
+            </p>
+          </div>
+
+          <div
+            className="storage-submode-tabs"
+            role="tablist"
+            aria-label="収納・分析ビュー切替"
+          >
+            <button
+              id="submode-storage-map-btn"
+              type="button"
+              role="tab"
+              aria-selected={subMode === 'map'}
+              className={`submode-tab-btn ${subMode === 'map' ? 'is-active' : ''}`}
+              onClick={() => setSubMode('map')}
+            >
+              <span>収納マップ</span>
+            </button>
+            <button
+              id="submode-wardrobe-analytics-btn"
+              type="button"
+              role="tab"
+              aria-selected={subMode === 'analytics'}
+              className={`submode-tab-btn ${
+                subMode === 'analytics' ? 'is-active' : ''
+              }`}
+              onClick={() => {
+                setSelectedBox(null);
+                setSubMode('analytics');
+              }}
+            >
+              <span>ワードローブ分析</span>
+            </button>
+          </div>
         </div>
-        <button
-          id="add-location-top-btn"
-          type="button"
-          className="btn btn-primary"
-          onClick={() => onOpenCreateLocation()}
-        >
-          ＋ 収納場所を追加
-        </button>
+
+        {subMode === 'map' && (
+          <div className="storage-header-subaction">
+            <button
+              id="add-location-top-btn"
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => onOpenCreateLocation()}
+              disabled={isOfflineReadOnly}
+            >
+              ＋ 収納場所を追加
+            </button>
+          </div>
+        )}
       </section>
 
-      {/* サマリピル群 */}
-      <div className="storage-kpi-row">
-        {sections.map((sec) => (
-          <div key={sec.storageType} className="storage-kpi-card">
-            <span className="storage-kpi-label">{sec.label}</span>
-            <div className="storage-kpi-Stats">
-              <strong className="storage-kpi-count">{sec.totalItemCount}</strong>
-              <span className="storage-kpi-unit">
-                点（{sec.boxes.length} ボックス）
-              </span>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* 保管形態別セクション */}
-      <div className="storage-sections-stack">
-        {sections.map((section) => {
-          const meta = STORAGE_TYPE_META[section.storageType];
-          return (
-            <section
-              key={section.storageType}
-              className="storage-section-block"
-              aria-labelledby={`storage-sec-${section.storageType}`}
-            >
-              <div className="storage-section-header">
-                <div>
-                  <div className="storage-section-title-row">
-                    <h3
-                      id={`storage-sec-${section.storageType}`}
-                      className="storage-section-title"
-                    >
-                      {section.label}
-                    </h3>
-                    <span className="badge badge-neutral">
-                      計 {section.totalItemCount} 点
-                    </span>
-                  </div>
-                  <p className="storage-section-desc">{meta.description}</p>
+      {subMode === 'analytics' ? (
+        <AnalyticsView
+          items={items}
+          outfits={outfits}
+          onDrillDownToCloset={(filterPatch, label) =>
+            onDrillDownToCloset?.(filterPatch, label)
+          }
+          onOpenCreateItem={onOpenCreateItem}
+          isOfflineReadOnly={isOfflineReadOnly}
+        />
+      ) : (
+        <>
+          {/* サマリピル群 */}
+          <div className="storage-kpi-row">
+            {sections.map((sec) => (
+              <div key={sec.storageType} className="storage-kpi-card">
+                <span className="storage-kpi-label">{sec.label}</span>
+                <div className="storage-kpi-Stats">
+                  <strong className="storage-kpi-count">
+                    {sec.totalItemCount}
+                  </strong>
+                  <span className="storage-kpi-unit">
+                    点（{sec.boxes.length} ボックス）
+                  </span>
                 </div>
-
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() =>
-                    onOpenCreateLocation({ storageType: section.storageType })
-                  }
-                >
-                  ＋ 場所を追加
-                </button>
               </div>
+            ))}
+          </div>
 
-              {section.boxes.length === 0 ? (
-                <div className="storage-empty-section">
-                  <span>登録された収納場所・アイテムはまだありません。</span>
-                  <button
-                    type="button"
-                    className="btn-inline-link"
-                    onClick={() =>
-                      onOpenCreateLocation({ storageType: section.storageType })
-                    }
-                  >
-                    最初の収納場所を作成する
-                  </button>
-                </div>
+          {/* 保管形態別セクション */}
+          <div className="storage-sections-stack">
+            {sections.map((section) => {
+              const meta = STORAGE_TYPE_META[section.storageType];
+              return (
+                <section
+                  key={section.storageType}
+                  className="storage-section-block"
+                  aria-labelledby={`storage-sec-${section.storageType}`}
+                >
+                  <div className="storage-section-header">
+                    <div>
+                      <div className="storage-section-title-row">
+                        <h3
+                          id={`storage-sec-${section.storageType}`}
+                          className="storage-section-title"
+                        >
+                          {section.label}
+                        </h3>
+                        <span className="badge badge-neutral">
+                          計 {section.totalItemCount} 点
+                        </span>
+                      </div>
+                      <p className="storage-section-desc">{meta.description}</p>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        onOpenCreateLocation({
+                          storageType: section.storageType,
+                        })
+                      }
+                      disabled={isOfflineReadOnly}
+                    >
+                      ＋ 場所を追加
+                    </button>
+                  </div>
+
+                  {section.boxes.length === 0 ? (
+                    <div className="storage-empty-section">
+                      <span>登録された収納場所・アイテムはまだありません。</span>
+                      <button
+                        type="button"
+                        className="btn-inline-link"
+                        onClick={() =>
+                          onOpenCreateLocation({
+                            storageType: section.storageType,
+                          })
+                        }
+                        disabled={isOfflineReadOnly}
+                      >
+                        最初の収納場所を作成する
+                      </button>
+                    </div>
               ) : (
                 <div className="storage-box-grid">
                   {section.boxes.map((box) => (
@@ -460,6 +549,7 @@ export function StorageMapView({
                                 onOpenEditLocation(box.location);
                               }
                             }}
+                            disabled={isOfflineReadOnly}
                           >
                             編集・削除
                           </button>
@@ -474,6 +564,7 @@ export function StorageMapView({
                                   boxName: box.boxName,
                                 })
                               }
+                              disabled={isOfflineReadOnly}
                             >
                               メモ登録
                             </button>
@@ -488,6 +579,8 @@ export function StorageMapView({
           );
         })}
       </div>
+        </>
+      )}
     </div>
   );
 }

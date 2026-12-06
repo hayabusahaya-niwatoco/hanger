@@ -64,6 +64,7 @@ export interface StylistAdvisorViewProps {
   outfits: readonly Outfit[];
   demoMode: boolean;
   needsConnectionSetup: boolean;
+  isOfflineReadOnly?: boolean;
   initialSubMode?: StylistSubMode;
   initialSuggestions?: readonly AiOutfitSuggestion[];
   initialSuggestionModel?: string;
@@ -106,6 +107,7 @@ export function StylistAdvisorView({
   outfits,
   demoMode,
   needsConnectionSetup,
+  isOfflineReadOnly = false,
   initialSubMode = 'suggest',
   initialSuggestions,
   initialSuggestionModel = '',
@@ -1124,7 +1126,11 @@ export function StylistAdvisorView({
                   type="button"
                   className="btn btn-primary"
                   onClick={() => void handleRunSuggestOutfits()}
-                  disabled={isSuggesting || candidateSummaryList.length === 0}
+                  disabled={
+                    isSuggesting ||
+                    candidateSummaryList.length === 0 ||
+                    isOfflineReadOnly
+                  }
                 >
                   {isSuggesting ? (
                     <>
@@ -1339,6 +1345,7 @@ export function StylistAdvisorView({
                 type="button"
                 className="btn btn-primary"
                 onClick={() => setOutfitModal({ open: true, mode: 'create' })}
+                disabled={isOfflineReadOnly}
               >
                 ＋ 手動でコーデを作成
               </button>
@@ -1785,7 +1792,9 @@ export function StylistAdvisorView({
                   type="button"
                   className="btn btn-primary"
                   onClick={() => void handleRunPurchaseDiagnosis()}
-                  disabled={isDiagnosing || !purchasePreviewUrl}
+                  disabled={
+                    isDiagnosing || !purchasePreviewUrl || isOfflineReadOnly
+                  }
                 >
                   {isDiagnosing ? (
                     <>
