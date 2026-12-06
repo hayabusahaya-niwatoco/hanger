@@ -77,7 +77,9 @@ export type GasAction =
   | 'upload_image'
   | 'analyze_image'
   | 'list_inbox'
-  | 'import_inbox_file';
+  | 'import_inbox_file'
+  | 'suggest_outfits'
+  | 'diagnose_purchase';
 
 export type GasErrorCode =
   | 'UNAUTHORIZED'
@@ -133,6 +135,7 @@ export interface PingData {
   folders_configured: PingFoldersStatus;
   gemini_configured?: boolean;
   gemini_tag_model?: string;
+  gemini_stylist_model?: string;
   server_time?: string;
 }
 
@@ -301,4 +304,80 @@ export interface ImportInboxFileData {
   thumb_file_id: string;
   thumb_url: string;
 }
+
+// --- Step 3: AI Outfit Stylist, Lookbook & Purchase Compatibility Advisor ---
+
+export interface WardrobeItemSummary {
+  id: string;
+  name: string;
+  category: string;
+  sub_category: string;
+  colors: string;
+  seasons: string;
+  storage_type: StorageType;
+  material_memo: string;
+}
+
+export interface WeatherSummaryPayload {
+  location_name?: string;
+  date?: string;
+  temp_max_c: number;
+  temp_min_c: number;
+  precip_prob_max: number;
+  weather_code?: number;
+  weather_label: string;
+  is_manual?: boolean;
+}
+
+export interface SuggestOutfitsPayload {
+  items_summary: WardrobeItemSummary[];
+  weather?: WeatherSummaryPayload;
+  tpo: string;
+  anchor_item_id?: string;
+  note?: string;
+}
+
+export interface AiOutfitSuggestion {
+  title: string;
+  item_ids: string[];
+  tpo_tags: string[];
+  temp_range: string;
+  reason: string;
+  styling_tip: string;
+}
+
+export interface SuggestOutfitsData {
+  suggestions: AiOutfitSuggestion[];
+  model: string;
+}
+
+export type PurchaseVerdict = 'buy' | 'consider' | 'hold';
+
+export interface DiagnosePurchasePayload {
+  base64_data: string;
+  mime_type: string;
+  items_summary: WardrobeItemSummary[];
+  note?: string;
+}
+
+export interface PurchaseDuplicateWarning {
+  item_id: string;
+  reason: string;
+}
+
+export interface PurchaseSuggestedOutfit {
+  title: string;
+  item_ids: string[];
+  reason: string;
+}
+
+export interface DiagnosePurchaseData {
+  verdict: PurchaseVerdict;
+  compatibility_score: number;
+  duplicate_warnings: PurchaseDuplicateWarning[];
+  suggested_outfits: PurchaseSuggestedOutfit[];
+  summary_comment: string;
+  model: string;
+}
+
 

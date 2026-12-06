@@ -7,6 +7,8 @@ import type {
   DeleteItemPayload,
   DeleteRecordData,
   DeleteRecordPayload,
+  DiagnosePurchaseData,
+  DiagnosePurchasePayload,
   GasAction,
   GasErrorCode,
   GasRequest,
@@ -19,6 +21,8 @@ import type {
   ListInboxData,
   ListInboxPayload,
   PingData,
+  SuggestOutfitsData,
+  SuggestOutfitsPayload,
   UploadImageData,
   UploadImagePayload,
   UpsertItemData,
@@ -168,6 +172,13 @@ function defaultHintForErrorCode(
     case 'UNAUTHORIZED':
       return '入力したパスコードと GAS 側のスクリプトプロパティ API_PASSCODE が一致しているか確認してください。';
     case 'CONFIG_ERROR': {
+      if (
+        serverMessage.includes('GEMINI_STYLIST_MODEL') ||
+        action === 'suggest_outfits' ||
+        action === 'diagnose_purchase'
+      ) {
+        return 'GAS のスクリプトプロパティに GEMINI_API_KEY（および任意で GEMINI_STYLIST_MODEL、未設定時は gemini-2.5-pro）を設定し、「デプロイを管理」→「新バージョン」で反映してください。';
+      }
       if (serverMessage.includes('GEMINI_API_KEY') || action === 'analyze_image') {
         return 'GAS のスクリプトプロパティに GEMINI_API_KEY（および任意で GEMINI_TAG_MODEL）を設定し、「デプロイを管理」→「新バージョン」で反映してください。未設定のまま手動でタグ入力・保存することも可能です。';
       }
@@ -187,6 +198,9 @@ function defaultHintForErrorCode(
       return 'GAS 側のスクリプトプロパティ設定および initSheets() の実行が完了しているか確認してください。';
     }
     case 'AI_ERROR':
+      if (action === 'suggest_outfits' || action === 'diagnose_purchase') {
+        return 'Gemini API でエラーが発生しました。API キー・クォータ上限・GEMINI_STYLIST_MODEL（例: gemini-2.5-pro / gemini-2.5-flash）の設定を確認してください。';
+      }
       return 'Gemini API でエラーが発生しました。API キー・クォータ上限・GEMINI_TAG_MODEL の設定を確認するか、そのままフォームを手動編集して保存してください。';
     case 'LOCK_TIMEOUT':
       return '他の更新処理と競合しました。数秒待ってから再度実行してください。';
@@ -378,6 +392,23 @@ export function createGasClient(config: GasConnectionConfig) {
         payload,
         options
       ),
+
+    suggestOutfits: (payload: SuggestOutfitsPayload, options?: GasCallOptions) =>
+      callGasApi<SuggestOutfitsData, SuggestOutfitsPayload>(
+        config,
+        'suggest_outfits',
+        payload,
+        options
+      ),
+
+    diagnosePurchase: (payload: DiagnosePurchasePayload, options?: GasCallOptions) =>
+      callGasApi<DiagnosePurchaseData, DiagnosePurchasePayload>(
+        config,
+        'diagnose_purchase',
+        payload,
+        options
+      ),
   };
 }
+
 

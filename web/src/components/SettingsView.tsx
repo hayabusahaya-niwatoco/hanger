@@ -25,6 +25,7 @@ export interface SettingsViewProps {
   savedSnapshot: { url: string; passcode: string };
   demoMode: boolean;
   demoItemCount: number;
+  demoOutfitCount?: number;
   demoLocationCount: number;
   onChangeWebAppUrl: (url: string) => void;
   onChangePasscode: (passcode: string) => void;
@@ -41,6 +42,7 @@ export function SettingsView({
   savedSnapshot,
   demoMode,
   demoItemCount,
+  demoOutfitCount,
   demoLocationCount,
   onChangeWebAppUrl,
   onChangePasscode,
@@ -169,8 +171,13 @@ export function SettingsView({
         {demoMode && (
           <div className="demo-status-strip">
             <span className="demo-stats-text">
-              現在のデモデータ: アイテム <strong>{demoItemCount}</strong> 件 / 収納場所{' '}
-              <strong>{demoLocationCount}</strong> 件（端末内 localStorage に保持）
+              現在のデモデータ: アイテム <strong>{demoItemCount}</strong> 件 /{' '}
+              {demoOutfitCount !== undefined && (
+                <>
+                  コーデ <strong>{demoOutfitCount}</strong> 件 /{' '}
+                </>
+              )}
+              収納場所 <strong>{demoLocationCount}</strong> 件（端末内 localStorage に保持）
             </span>
             <button
               id="reset-demo-data-btn"
@@ -423,7 +430,7 @@ export function SettingsView({
                       >
                         {pingState.response.data.gemini_configured
                           ? '設定済み'
-                          : '未設定 (AI自動タグ任意)'}
+                          : '未設定 (AI機能任意)'}
                       </span>
                     </li>
                     {pingState.response.data.gemini_tag_model && (
@@ -431,6 +438,14 @@ export function SettingsView({
                         <span className="check-name">GEMINI_TAG_MODEL</span>
                         <span className="badge badge-neutral">
                           {pingState.response.data.gemini_tag_model}
+                        </span>
+                      </li>
+                    )}
+                    {pingState.response.data.gemini_stylist_model && (
+                      <li className="check-item">
+                        <span className="check-name">GEMINI_STYLIST_MODEL</span>
+                        <span className="badge badge-neutral">
+                          {pingState.response.data.gemini_stylist_model}
                         </span>
                       </li>
                     )}

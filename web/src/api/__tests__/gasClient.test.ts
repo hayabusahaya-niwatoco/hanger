@@ -308,4 +308,140 @@ describe('web/src/api/gasClient.ts', () => {
       hint: expect.stringContaining('Gemini API'),
     });
   });
+
+  it('calls Step 3 suggest_outfits and diagnose_purchase actions and surfaces GEMINI_STYLIST_MODEL hints', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              suggestions: [
+                {
+                  title: '撥水コート×白シャツの雨天カフェコーデ',
+                  item_ids: ['demo-item-04', 'demo-item-01', 'demo-item-05'],
+                  tpo_tags: ['雨の日', 'カフェ作業'],
+                  temp_range: '10〜16℃',
+                  reason: '撥水ギャバジン素材で小雨にも対応。',
+                  styling_tip: '室内では袖口を軽くロールアップ。',
+                },
+              ],
+              model: 'gemini-2.5-pro',
+            },
+            server_time: '2026-12-06T01:00:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              verdict: 'consider',
+              compatibility_score: 62,
+              duplicate_warnings: [
+                {
+                  item_id: 'demo-item-02',
+                  reason: '既存のネイビーブレザーと役割が重なります。',
+                },
+              ],
+              suggested_outfits: [
+                {
+                  title: 'チャコールスラックス合わせ',
+                  item_ids: ['demo-item-01', 'demo-item-05'],
+                  reason: 'オンタイムにそのまま着回せます。',
+                },
+              ],
+              summary_comment: '素材感で使い分けられるか確認してください。',
+              model: 'gemini-2.5-pro',
+            },
+            server_time: '2026-12-06T01:01:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: 'CONFIG_ERROR',
+              message: 'スクリプトプロパティ GEMINI_API_KEY が設定されていません。',
+            },
+          }),
+          { status: 200 }
+        )
+      );
+
+    const client = createGasClient({
+      webAppUrl: SAMPLE_EXEC_URL,
+      passcode: 'secret-pass',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const summary = [
+      {
+        id: 'demo-item-01',
+        name: '白BDシャツ',
+        category: 'tops',
+        sub_category: 'shirt',
+        colors: 'white',
+        seasons: 'spring,autumn',
+        storage_type: 'hanger' as const,
+        material_memo: '綿100%',
+      },
+    ];
+
+    const suggestRes = await client.suggestOutfits({
+      items_summary: summary,
+      weather: {
+        location_name: '北九州',
+        temp_max_c: 16,
+        temp_min_c: 9,
+        precip_prob_max: 60,
+        weather_label: '小雨',
+      },
+      tpo: '雨の日,カフェ作業',
+      anchor_item_id: 'demo-item-01',
+    });
+
+    expect(suggestRes.data.model).toBe('gemini-2.5-pro');
+    expect(suggestRes.data.suggestions).toHaveLength(1);
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      action: 'suggest_outfits',
+      passcode: 'secret-pass',
+      payload: {
+        tpo: '雨の日,カフェ作業',
+        anchor_item_id: 'demo-item-01',
+      },
+    });
+
+    const diagRes = await client.diagnosePurchase({
+      base64_data: 'UklGRh4=',
+      mime_type: 'image/webp',
+      items_summary: summary,
+      note: '店頭試着',
+    });
+    expect(diagRes.data.verdict).toBe('consider');
+    expect(diagRes.data.compatibility_score).toBe(62);
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+      action: 'diagnose_purchase',
+      passcode: 'secret-pass',
+      payload: {
+        base64_data: 'UklGRh4=',
+        mime_type: 'image/webp',
+        items_summary: summary,
+        note: '店頭試着',
+      },
+    });
+
+    await expect(
+      client.suggestOutfits({ items_summary: summary, tpo: 'きれいめ' })
+    ).rejects.toMatchObject({
+      code: 'CONFIG_ERROR',
+      hint: expect.stringContaining('GEMINI_STYLIST_MODEL'),
+    });
+  });
 });

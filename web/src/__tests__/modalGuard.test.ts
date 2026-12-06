@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { INITIAL_DEMO_ITEMS, INITIAL_DEMO_LOCATIONS } from '../data/demoData.ts';
+import {
+  INITIAL_DEMO_ITEMS,
+  INITIAL_DEMO_LOCATIONS,
+  INITIAL_DEMO_OUTFITS,
+} from '../data/demoData.ts';
 import {
   buildUpsertItemPayload,
   buildUpsertLocationPayload,
+  buildUpsertOutfitPayload,
   createItemFormDraft,
   createLocationFormDraft,
+  createOutfitFormDraft,
   isItemFormDirty,
   isLocationFormDirty,
+  isOutfitFormDirty,
+  parseOutfitItemIds,
   resolveModalCloseAttempt,
 } from '../utils/modalGuard.ts';
 
@@ -109,5 +117,44 @@ describe('web/src/utils/modalGuard.ts', () => {
     expect(() =>
       buildUpsertLocationPayload({ ...initialLocDraft, box_name: '' })
     ).toThrow('必須');
+  });
+
+  it('detects unsaved changes and validates OutfitFormDraft for Lookbook CRUD', () => {
+    const existingOutfit = INITIAL_DEMO_OUTFITS[0];
+    expect(parseOutfitItemIds(existingOutfit.item_ids_json)).toContain('demo-item-02');
+    expect(parseOutfitItemIds('<<<broken-json>>>')).toEqual([]);
+
+    const initialOutfitDraft = createOutfitFormDraft(existingOutfit);
+    expect(
+      isOutfitFormDirty(initialOutfitDraft, {
+        ...initialOutfitDraft,
+        item_ids: [...initialOutfitDraft.item_ids],
+        tpo_tags: [...initialOutfitDraft.tpo_tags],
+      })
+    ).toBe(false);
+
+    const editedOutfitDraft = {
+      ...initialOutfitDraft,
+      title: '冬のジャケパン通勤コーデ',
+      tpo_tags: ['きれいめ', '防寒重視'],
+    };
+    expect(isOutfitFormDirty(initialOutfitDraft, editedOutfitDraft)).toBe(true);
+
+    const payload = buildUpsertOutfitPayload(editedOutfitDraft, existingOutfit);
+    expect(payload).toEqual({
+      id: existingOutfit.id,
+      title: '冬のジャケパン通勤コーデ',
+      item_ids_json: JSON.stringify(initialOutfitDraft.item_ids),
+      tpo_tags: 'きれいめ,防寒重視',
+      temp_range: existingOutfit.temp_range,
+      ai_comment: existingOutfit.ai_comment,
+    });
+
+    expect(() =>
+      buildUpsertOutfitPayload({ ...editedOutfitDraft, title: '  ' })
+    ).toThrow('必須');
+    expect(() =>
+      buildUpsertOutfitPayload({ ...editedOutfitDraft, item_ids: [] })
+    ).toThrow('1着以上');
   });
 });

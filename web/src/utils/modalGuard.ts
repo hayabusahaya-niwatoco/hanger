@@ -3,9 +3,11 @@ import type {
   Item,
   ItemStatus,
   Location,
+  Outfit,
   StorageType,
   UpsertItemPayload,
   UpsertLocationPayload,
+  UpsertOutfitPayload,
 } from '../types/models.ts';
 import { parseCsvTokens, serializeCsvTokens } from './closetFilter.ts';
 
@@ -28,6 +30,14 @@ export interface LocationFormDraft {
   storage_type: StorageType;
   box_name: string;
   memo: string;
+}
+
+export interface OutfitFormDraft {
+  title: string;
+  item_ids: string[];
+  tpo_tags: string[];
+  temp_range: string;
+  ai_comment: string;
 }
 
 export type ModalCloseReason =
@@ -192,6 +202,99 @@ export function buildUpsertLocationPayload(
     storage_type: draft.storage_type,
     box_name: trimmedBoxName,
     memo: draft.memo.trim(),
+  };
+}
+
+/**
+ * `outfits.item_ids_json` 文字列を安全に UUID 配列へパースする純粋関数
+ */
+export function parseOutfitItemIds(rawJson: string | undefined | null): string[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const entry of parsed) {
+      if (typeof entry !== 'string') continue;
+      const clean = entry.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function createOutfitFormDraft(
+  outfit?: Outfit | null,
+  defaults?: Partial<OutfitFormDraft>
+): OutfitFormDraft {
+  if (outfit) {
+    return {
+      title: outfit.title,
+      item_ids: parseOutfitItemIds(outfit.item_ids_json),
+      tpo_tags: parseCsvTokens(outfit.tpo_tags),
+      temp_range: outfit.temp_range,
+      ai_comment: outfit.ai_comment,
+    };
+  }
+
+  return {
+    title: defaults?.title ?? '',
+    item_ids: defaults?.item_ids ? [...defaults.item_ids] : [],
+    tpo_tags: defaults?.tpo_tags ? [...defaults.tpo_tags] : [],
+    temp_range: defaults?.temp_range ?? '',
+    ai_comment: defaults?.ai_comment ?? '',
+  };
+}
+
+export function isOutfitFormDirty(
+  initial: OutfitFormDraft,
+  current: OutfitFormDraft
+): boolean {
+  return (
+    initial.title.trim() !== current.title.trim() ||
+    JSON.stringify(initial.item_ids) !== JSON.stringify(current.item_ids) ||
+    serializeCsvTokens(initial.tpo_tags) !== serializeCsvTokens(current.tpo_tags) ||
+    initial.temp_range.trim() !== current.temp_range.trim() ||
+    initial.ai_comment.trim() !== current.ai_comment.trim()
+  );
+}
+
+export function buildUpsertOutfitPayload(
+  draft: OutfitFormDraft,
+  existingOutfit?: Outfit | null
+): UpsertOutfitPayload {
+  const trimmedTitle = draft.title.trim();
+  if (!trimmedTitle) {
+    throw new Error('コーディネート名は必須です。');
+  }
+
+  const dedupedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of draft.item_ids) {
+    const clean = id.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      dedupedIds.push(clean);
+    }
+  }
+
+  if (dedupedIds.length === 0) {
+    throw new Error('コーディネートに含める衣類を1着以上選択してください。');
+  }
+
+  return {
+    ...(existingOutfit?.id ? { id: existingOutfit.id } : {}),
+    title: trimmedTitle,
+    item_ids_json: JSON.stringify(dedupedIds),
+    tpo_tags: serializeCsvTokens(draft.tpo_tags),
+    temp_range: draft.temp_range.trim(),
+    ai_comment: draft.ai_comment.trim(),
   };
 }
 
