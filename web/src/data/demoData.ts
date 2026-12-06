@@ -1,13 +1,20 @@
 import type {
+  AiOutfitSuggestion,
   AnalyzeImageData,
+  DiagnosePurchaseData,
   InboxFile,
   Item,
   Location,
+  Outfit,
+  SuggestOutfitsData,
+  SuggestOutfitsPayload,
+  WardrobeItemSummary,
 } from '../types/models.ts';
 
 export const DEMO_STORAGE_KEYS = {
   ENABLED: 'hanger.demoMode',
   ITEMS: 'hanger.demo.items.v1',
+  OUTFITS: 'hanger.demo.outfits.v1',
   LOCATIONS: 'hanger.demo.locations.v1',
   IMPORTED_INBOX_IDS: 'hanger.demo.importedInboxIds.v1',
 } as const;
@@ -434,12 +441,67 @@ export const INITIAL_DEMO_ITEMS: readonly Item[] = [
   },
 ];
 
+export const INITIAL_DEMO_OUTFITS: readonly Outfit[] = [
+  {
+    id: 'demo-outfit-01',
+    title: '秋のきれいめジャケパン通勤コーデ',
+    item_ids_json: JSON.stringify([
+      'demo-item-02',
+      'demo-item-01',
+      'demo-item-05',
+      'demo-item-12',
+      'demo-item-13',
+    ]),
+    tpo_tags: 'きれいめ,通勤',
+    temp_range: '13〜19℃',
+    ai_comment:
+      'ネイビーブレザーと白BDシャツの定番コンビに、チャコールスラックスで引き締めた知的スタイル。14インチPC対応のPORTERトートで通勤も快適です。',
+    created_at: '2026-11-28T09:00:00.000Z',
+    updated_at: '2026-12-02T12:00:00.000Z',
+  },
+  {
+    id: 'demo-outfit-02',
+    title: '雨の日の撥水コート＆カフェ作業スタイル',
+    item_ids_json: JSON.stringify([
+      'demo-item-04',
+      'demo-item-08',
+      'demo-item-06',
+      'demo-item-11',
+      'demo-item-12',
+    ]),
+    tpo_tags: '雨の日,カフェ作業',
+    temp_range: '11〜16℃',
+    ai_comment:
+      '撥水ギャバジンコートと防水スプレー済み990v6で雨天の移動も安心。室内ではコートを脱いでボーダーバスクシャツ1枚で過ごせます。',
+    created_at: '2026-11-30T10:30:00.000Z',
+    updated_at: '2026-12-03T18:00:00.000Z',
+  },
+  {
+    id: 'demo-outfit-03',
+    title: '休日の大人モノトーン・リラックスカジュアル',
+    item_ids_json: JSON.stringify([
+      'demo-item-10',
+      'demo-item-07',
+      'demo-item-05',
+      'demo-item-11',
+    ]),
+    tpo_tags: 'カジュアル,カフェ作業',
+    temp_range: '12〜17℃',
+    ai_comment:
+      'グレースウェットの首元から白Tを2cm覗かせて抜け感を出し、ボトムスはセンタープレススラックスで部屋着見えを回避。',
+    created_at: '2026-12-01T11:00:00.000Z',
+    updated_at: '2026-12-04T09:30:00.000Z',
+  },
+];
+
 export function cloneInitialDemoData(): {
   items: Item[];
+  outfits: Outfit[];
   locations: Location[];
 } {
   return {
     items: INITIAL_DEMO_ITEMS.map((item) => ({ ...item })),
+    outfits: INITIAL_DEMO_OUTFITS.map((outfit) => ({ ...outfit })),
     locations: INITIAL_DEMO_LOCATIONS.map((loc) => ({ ...loc })),
   };
 }
@@ -458,15 +520,24 @@ export function readInitialDemoMode(hasSavedGasUrl: boolean): boolean {
 
 export function loadDemoStateFromStorage(): {
   items: Item[];
+  outfits: Outfit[];
   locations: Location[];
 } {
   try {
     const rawItems = window.localStorage.getItem(DEMO_STORAGE_KEYS.ITEMS);
+    const rawOutfits = window.localStorage.getItem(DEMO_STORAGE_KEYS.OUTFITS);
     const rawLocations = window.localStorage.getItem(DEMO_STORAGE_KEYS.LOCATIONS);
     const items = rawItems ? (JSON.parse(rawItems) as Item[]) : null;
+    const outfits = rawOutfits ? (JSON.parse(rawOutfits) as Outfit[]) : null;
     const locations = rawLocations ? (JSON.parse(rawLocations) as Location[]) : null;
     if (Array.isArray(items) && Array.isArray(locations)) {
-      return { items, locations };
+      return {
+        items,
+        outfits: Array.isArray(outfits)
+          ? outfits
+          : INITIAL_DEMO_OUTFITS.map((o) => ({ ...o })),
+        locations,
+      };
     }
   } catch {
     // fallback to initial demo data
@@ -476,7 +547,8 @@ export function loadDemoStateFromStorage(): {
 
 export function saveDemoStateToStorage(
   items: readonly Item[],
-  locations: readonly Location[]
+  locations: readonly Location[],
+  outfits?: readonly Outfit[]
 ): void {
   try {
     window.localStorage.setItem(DEMO_STORAGE_KEYS.ITEMS, JSON.stringify(items));
@@ -484,6 +556,12 @@ export function saveDemoStateToStorage(
       DEMO_STORAGE_KEYS.LOCATIONS,
       JSON.stringify(locations)
     );
+    if (outfits !== undefined) {
+      window.localStorage.setItem(
+        DEMO_STORAGE_KEYS.OUTFITS,
+        JSON.stringify(outfits)
+      );
+    }
   } catch {
     // ignore quota or private mode errors
   }
@@ -491,10 +569,12 @@ export function saveDemoStateToStorage(
 
 export function resetDemoStateInStorage(): {
   items: Item[];
+  outfits: Outfit[];
   locations: Location[];
 } {
   try {
     window.localStorage.removeItem(DEMO_STORAGE_KEYS.ITEMS);
+    window.localStorage.removeItem(DEMO_STORAGE_KEYS.OUTFITS);
     window.localStorage.removeItem(DEMO_STORAGE_KEYS.LOCATIONS);
     window.localStorage.removeItem(DEMO_STORAGE_KEYS.IMPORTED_INBOX_IDS);
   } catch {
@@ -894,4 +974,452 @@ export function resolveDemoAiSuggestion(params: {
     model: 'gemini-2.5-flash (demo)',
   };
 }
+
+// ============================================================================
+// Step 3 Demo Mode: AI Outfit Suggestions & Purchase Compatibility Diagnosis
+// ============================================================================
+
+export interface DemoPurchaseCandidatePreset {
+  id: string;
+  label: string;
+  subLabel: string;
+  filename: string;
+  defaultNote: string;
+  dataUrl: string;
+}
+
+export const DEMO_PURCHASE_CANDIDATE_PRESETS: readonly DemoPurchaseCandidatePreset[] = [
+  {
+    id: 'purchase-preset-terracotta-knit',
+    label: 'テラコッタ クルーネックニット',
+    subLabel: '好相性・買い推奨サンプル',
+    filename: 'ec_terracotta_lambswool_knit.svg',
+    defaultNote: 'ECサイトで検討中（12,800円）。手持ちのコートやスラックスに差し色として合うか診断したい',
+    dataUrl: createDemoGarmentPhotoDataUrl({
+      silhouette: 'shirt',
+      fill: '#c2593f',
+      stroke: '#6e2c1b',
+      accent: '#fde8e1',
+    }),
+  },
+  {
+    id: 'purchase-preset-navy-blazer',
+    label: '濃紺 ウールシングルブレザー',
+    subLabel: '重複注意サンプル',
+    filename: 'store_navy_wool_blazer.svg',
+    defaultNote: '店頭で試着中（36,000円）。オンオフ兼用のネイビージャケットとして検討',
+    dataUrl: createDemoGarmentPhotoDataUrl({
+      silhouette: 'coat',
+      fill: '#1e3a5f',
+      stroke: '#0f1f36',
+      accent: '#e2e8f0',
+    }),
+  },
+  {
+    id: 'purchase-preset-beige-coat',
+    label: 'ベージュ 撥水ステンカラーコート',
+    subLabel: '使い分け検討サンプル',
+    filename: 'store_beige_balmacaan_coat.svg',
+    defaultNote: 'セール品（24,000円）。春・秋の雨天通勤用にどうか迷い中',
+    dataUrl: createDemoGarmentPhotoDataUrl({
+      silhouette: 'coat',
+      fill: '#decbb1',
+      stroke: '#786246',
+      accent: '#ffffff',
+    }),
+  },
+];
+
+/**
+ * デモモード時の AI コーディネート提案シミュレーション。
+ * 実際の候補アイテム (`items_summary`) のみを使用し、`anchor_item_id`・天気・TPO を忠実に反映する。
+ */
+export function resolveDemoOutfitSuggestions(
+  payload: SuggestOutfitsPayload
+): SuggestOutfitsData {
+  const pool = payload.items_summary;
+  if (pool.length === 0) {
+    return {
+      suggestions: [],
+      model: 'gemini-2.5-pro (demo)',
+    };
+  }
+
+  const byCat = (cat: string) => pool.filter((i) => i.category === cat);
+  const tops = byCat('tops');
+  const outers = byCat('outerwear');
+  const bottoms = byCat('bottoms');
+  const onepieces = byCat('onepiece');
+  const shoes = byCat('shoes');
+  const bags = byCat('bags');
+  const accessories = byCat('accessories');
+
+  const anchorId = (payload.anchor_item_id ?? '').trim();
+  const anchorItem = anchorId ? pool.find((i) => i.id === anchorId) : undefined;
+
+  const tempMax = payload.weather?.temp_max_c ?? 17;
+  const tempMin = payload.weather?.temp_min_c ?? 9;
+  const precip = payload.weather?.precip_prob_max ?? 20;
+  const weatherLabel = payload.weather?.weather_label || '晴れ時々曇り';
+  const tempRangeLabel = `${Math.round(tempMin)}〜${Math.round(tempMax)}℃`;
+
+  const tpoTokens = payload.tpo
+    .split(/[,、/\s]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const isRainy = precip >= 50 || tpoTokens.includes('雨の日') || weatherLabel.includes('雨');
+  const isCold = tempMax <= 15 || tempMin <= 8 || tpoTokens.includes('防寒重視');
+  const isFormal = tpoTokens.includes('きれいめ');
+  const isLive = tpoTokens.includes('ライブ参戦');
+  const isCafe = tpoTokens.includes('カフェ作業');
+
+  const pickRotating = (
+    list: readonly WardrobeItemSummary[],
+    idx: number,
+    excludeId?: string
+  ): WardrobeItemSummary | undefined => {
+    const filtered = excludeId ? list.filter((x) => x.id !== excludeId) : list;
+    if (filtered.length === 0) return undefined;
+    return filtered[idx % filtered.length];
+  };
+
+  const dedupeIds = (items: Array<WardrobeItemSummary | undefined>): string[] => {
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const entry of items) {
+      if (entry && !seen.has(entry.id)) {
+        seen.add(entry.id);
+        ids.push(entry.id);
+      }
+    }
+    return ids;
+  };
+
+  const baseTags =
+    tpoTokens.length > 0
+      ? tpoTokens.slice(0, 3)
+      : isRainy
+        ? ['雨の日', 'デイリー']
+        : ['デイリー', '着回し'];
+
+  const suggestions: AiOutfitSuggestion[] = [];
+  const variantCount = Math.min(3, Math.max(1, pool.length >= 4 ? 3 : pool.length));
+
+  for (let v = 0; v < variantCount; v += 1) {
+    let chosenPieces: Array<WardrobeItemSummary | undefined> = [];
+
+    if (anchorItem) {
+      // 起点アイテムを先頭に固定し、他カテゴリをローテーションして最大3通りの着回しを作る
+      const top =
+        anchorItem.category === 'tops' || anchorItem.category === 'onepiece'
+          ? anchorItem
+          : pickRotating(tops.length > 0 ? tops : onepieces, v, anchorItem.id);
+      const bottom =
+        anchorItem.category === 'bottoms' || anchorItem.category === 'onepiece'
+          ? anchorItem.category === 'bottoms'
+            ? anchorItem
+            : undefined
+          : pickRotating(bottoms, v, anchorItem.id);
+      const outer =
+        anchorItem.category === 'outerwear'
+          ? anchorItem
+          : isCold || isRainy || v === 0
+            ? pickRotating(outers, v, anchorItem.id)
+            : undefined;
+      const shoe =
+        anchorItem.category === 'shoes'
+          ? anchorItem
+          : pickRotating(shoes, v, anchorItem.id);
+      const bag =
+        anchorItem.category === 'bags'
+          ? anchorItem
+          : v !== 2
+            ? pickRotating(bags, v, anchorItem.id)
+            : undefined;
+      const acc =
+        anchorItem.category === 'accessories'
+          ? anchorItem
+          : v === 1 && accessories.length > 0
+            ? pickRotating(accessories, v, anchorItem.id)
+            : undefined;
+
+      chosenPieces = [anchorItem, outer, top, bottom, shoe, bag, acc];
+    } else {
+      // 全体から天候・TPOに合わせて構築
+      const preferredOuters = isRainy
+        ? [
+            ...outers.filter(
+              (o) => o.name.includes('撥水') || o.sub_category === 'coat'
+            ),
+            ...outers,
+          ]
+        : isFormal
+          ? [
+              ...outers.filter((o) => o.sub_category === 'jacket'),
+              ...outers,
+            ]
+          : outers;
+
+      const preferredTops = isFormal
+        ? [...tops.filter((t) => t.sub_category === 'shirt'), ...tops]
+        : isLive
+          ? [
+              ...tops.filter(
+                (t) => t.sub_category === 'tshirt' || t.sub_category === 'sweat'
+              ),
+              ...tops,
+            ]
+          : tops;
+
+      const top = pickRotating(
+        preferredTops.length > 0 ? preferredTops : onepieces,
+        v
+      );
+      const bottom =
+        top?.category === 'onepiece' ? undefined : pickRotating(bottoms, v);
+      const outer =
+        isCold || isRainy || isFormal || v < 2
+          ? pickRotating(preferredOuters, v)
+          : undefined;
+      const shoe = pickRotating(shoes, v);
+      const bag = isCafe || v === 0 ? pickRotating(bags, v) : undefined;
+      const acc = isCold && v === 2 ? pickRotating(accessories, 0) : undefined;
+
+      chosenPieces = [outer, top, bottom, shoe, bag, acc];
+    }
+
+    let itemIds = dedupeIds(chosenPieces);
+    if (itemIds.length === 0) {
+      itemIds = [anchorItem ? anchorItem.id : pool[v % pool.length].id];
+    } else if (itemIds.length === 1 && pool.length > 1) {
+      const extra = pool.find((p) => p.id !== itemIds[0]);
+      if (extra) itemIds.push(extra.id);
+    }
+
+    const patternLabel =
+      v === 0
+        ? isRainy
+          ? '雨対策＆快適バランス'
+          : isFormal
+            ? '王道クリーン・きれいめ'
+            : isLive
+              ? '動きやすさ重視アクティブ'
+              : '好印象ベーシック'
+        : v === 1
+          ? isCafe
+            ? 'リラックス知的な作業仕様'
+            : 'こなれ感レイヤード'
+          : '軽快コントラスト配色';
+
+    const title = anchorItem
+      ? `「${anchorItem.name.slice(0, 16)}」着回し ${v + 1}：${patternLabel}`
+      : `${patternLabel}コーデ（${weatherLabel}・最高${Math.round(tempMax)}℃対応）`;
+
+    const pieceNames = itemIds
+      .map((id) => pool.find((p) => p.id === id)?.name)
+      .filter((n): n is string => Boolean(n));
+
+    const reasonParts: string[] = [];
+    if (anchorItem) {
+      reasonParts.push(`起点に選んだ「${anchorItem.name}」が主役になるよう配色を整えました。`);
+    }
+    reasonParts.push(
+      `${weatherLabel}（最高${Math.round(tempMax)}℃ / 最低${Math.round(
+        tempMin
+      )}℃・降水確率${Math.round(precip)}%）に合わせ、${pieceNames
+        .slice(0, 2)
+        .join('と')}で温度調整しやすい構成にしています。`
+    );
+    if (payload.note?.trim()) {
+      reasonParts.push(`メモ「${payload.note.trim().slice(0, 40)}」も考慮しました。`);
+    }
+
+    const tipVariants = [
+      '室内の暖房に合わせて前開きや袖口で抜け感を作ると、重たく見えずすっきりまとまります。',
+      'トップスとボトムスの明度差をはっきりさせることで、定番アイテム同士でも洗練された印象になります。',
+      '足元とバッグのトーンを揃えると、全体の統一感が一段アップします。',
+    ];
+
+    suggestions.push({
+      title,
+      item_ids: itemIds,
+      tpo_tags: baseTags,
+      temp_range: tempRangeLabel,
+      reason: reasonParts.join(' '),
+      styling_tip: tipVariants[v % tipVariants.length],
+    });
+  }
+
+  return {
+    suggestions,
+    model: 'gemini-2.5-pro (demo)',
+  };
+}
+
+/**
+ * デモモード時の買い物相性＆重複リスク AI 診断シミュレーション（メモリ内のみ・Drive保存なし）
+ */
+export function resolveDemoPurchaseDiagnosis(params: {
+  itemsSummary: readonly WardrobeItemSummary[];
+  note?: string;
+  filename?: string;
+  presetId?: string;
+}): DiagnosePurchaseData {
+  const pool = params.itemsSummary;
+  const lowerHint = `${params.presetId ?? ''} ${params.filename ?? ''} ${
+    params.note ?? ''
+  }`.toLowerCase();
+
+  const findByPredicate = (
+    fn: (item: WardrobeItemSummary) => boolean
+  ): WardrobeItemSummary | undefined => pool.find(fn);
+
+  const buildSampleOutfits = (
+    preferCategories: string[][],
+    titles: string[],
+    reasons: string[]
+  ) => {
+    const results: DiagnosePurchaseData['suggested_outfits'] = [];
+    for (let i = 0; i < preferCategories.length; i += 1) {
+      const cats = preferCategories[i];
+      const ids: string[] = [];
+      for (const cat of cats) {
+        const matches = pool.filter(
+          (item) => item.category === cat && !ids.includes(item.id)
+        );
+        if (matches.length > 0) {
+          ids.push(matches[i % matches.length].id);
+        }
+      }
+      if (ids.length === 0 && pool.length > 0) {
+        ids.push(pool[i % pool.length].id);
+      }
+      if (ids.length > 0) {
+        results.push({
+          title: titles[i] || `着回しシミュレーション ${i + 1}`,
+          item_ids: ids,
+          reason: reasons[i] || '手持ちの定番アイテムと自然に馴染みます。',
+        });
+      }
+    }
+    return results;
+  };
+
+  // パターン1: ネイビーブレザー／ジャケット系（明確な重複注意サンプル）
+  if (
+    params.presetId === 'purchase-preset-navy-blazer' ||
+    lowerHint.includes('blazer') ||
+    lowerHint.includes('ブレザー') ||
+    lowerHint.includes('ネイビージャケット')
+  ) {
+    const existingBlazer =
+      findByPredicate(
+        (i) =>
+          i.category === 'outerwear' &&
+          (i.sub_category === 'jacket' || i.colors.includes('navy'))
+      ) ?? pool[0];
+
+    return {
+      verdict: existingBlazer ? 'hold' : 'consider',
+      compatibility_score: existingBlazer ? 46 : 70,
+      duplicate_warnings: existingBlazer
+        ? [
+            {
+              item_id: existingBlazer.id,
+              reason: `手持ちの「${existingBlazer.name}」と色味（ネイビー系）・きれいめ羽織りとしての着用シーンがほぼ重なります。買い替え目的でない場合は出番を奪い合う可能性が高いです。`,
+            },
+          ]
+        : [],
+      suggested_outfits: buildSampleOutfits(
+        [
+          ['tops', 'bottoms', 'bags'],
+          ['tops', 'bottoms', 'shoes'],
+        ],
+        [
+          '白シャツ×スラックスの王道オンタイム着回し',
+          'カットソー×デニムの休日きれいめ崩し',
+        ],
+        [
+          '手持ちのシャツ・スラックスとの相性自体は良好ですが、既存のジャケットでも同じ組が可能です。',
+          'カジュアルボトムスと合わせれば休日にも使えます。素材感や洗濯性に明確な差があるか確認しましょう。',
+        ]
+      ),
+      summary_comment: existingBlazer
+        ? `着回し自体はしやすい定番品ですが、すでにクローゼットに「${existingBlazer.name}」があるため重複リスクが高い診断結果（46点）となりました。夏用の通気素材や自宅洗い対応など明確な役割分担がない場合は見送りをおすすめします。`
+        : 'ベーシックなネイビージャケットで手持ちのボトムスとも合わせやすい一着です。',
+      model: 'gemini-2.5-pro (demo)',
+    };
+  }
+
+  // パターン2: ベージュコート系（使い分け検討サンプル）
+  if (
+    params.presetId === 'purchase-preset-beige-coat' ||
+    lowerHint.includes('balmacaan') ||
+    lowerHint.includes('ステンカラー') ||
+    lowerHint.includes('トレンチ')
+  ) {
+    const existingCoat = findByPredicate(
+      (i) => i.category === 'outerwear' && i.sub_category === 'coat'
+    );
+
+    return {
+      verdict: 'consider',
+      compatibility_score: existingCoat ? 58 : 82,
+      duplicate_warnings: existingCoat
+        ? [
+            {
+              item_id: existingCoat.id,
+              reason: `手持ちの「${existingCoat.name}」と丈感・ベージュ系トーンが近く、春・秋の主役アウター枠で競合します。`,
+            },
+          ]
+        : [],
+      suggested_outfits: buildSampleOutfits(
+        [
+          ['tops', 'bottoms', 'shoes'],
+          ['tops', 'bottoms', 'bags'],
+        ],
+        [
+          '雨天対応・きれいめ通勤コートスタイル',
+          'スウェット＆スニーカーとの休日トラッドミックス',
+        ],
+        [
+          'ダークトーンのボトムスと合わせるとベージュの軽やかさが引き立ちます。',
+          'カジュアルなトップスとも相性がよく、オンオフ両方で活躍します。',
+        ]
+      ),
+      summary_comment: existingCoat
+        ? `手持ちのボトムス・靴との相性は高いものの、既に「${existingCoat.name}」を所有しているため58点（慎重に検討）と判定しました。着丈や撥水性能、ライナー有無で使い分けられるかチェックしてみてください。`
+        : '春・秋の端境期に重宝するベージュコートで、手持ちの濃色ボトムスと好相性です。',
+      model: 'gemini-2.5-pro (demo)',
+    };
+  }
+
+  // パターン3（既定）: 差し色ニットや新規アイテム（重複なし・高相性 買い推奨サンプル）
+  return {
+    verdict: 'buy',
+    compatibility_score: 89,
+    duplicate_warnings: [],
+    suggested_outfits: buildSampleOutfits(
+      [
+        ['outerwear', 'bottoms', 'shoes'],
+        ['outerwear', 'bottoms', 'bags'],
+        ['tops', 'bottoms', 'accessories'],
+      ],
+      [
+        'ステンカラーコートのインナーに効かせる上品差し色コーデ',
+        'ネイビージャケット×スラックスの知的な暖色レイヤード',
+        '白シャツ襟覗かせ×デニムの休日トラッドスタイル',
+      ],
+      [
+        'ベーシックカラー中心の手持ちアウター・ボトムスに温かみのあるアクセントを加えられます。',
+        'ネイビーやチャコールとの補色バランスが美しく、マンネリ解消に直結します。',
+        '白シャツを中に重ねることで顔まわりが明るく見え、春先や秋口から冬まで長く着回せます。',
+      ]
+    ),
+    summary_comment:
+      '手持ちのワードローブ（白・黒・ネイビー・チャコール・ベージュ中心）と被らない絶妙なカラー・質感で、既存のアウターやボトムスと即戦力で3パターン以上組める好相性アイテムです（89点・買い推奨）。',
+    model: 'gemini-2.5-pro (demo)',
+  };
+}
+
 

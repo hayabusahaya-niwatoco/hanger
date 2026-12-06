@@ -1,4 +1,4 @@
-# HANGER 共通仕様書 (Step 0 - Step 2)
+# HANGER 共通仕様書 (Step 0 - Step 3)
 
 本書は個人向けワードローブ管理アプリ **HANGER** のバックエンド（Google Sheets / Google Drive / Google Apps Script）とクライアント（PWA `web/` および将来追加される Android アプリ `android/`）が共有するデータベーススキーマおよび JSON Web API 契約を定義します。
 
@@ -169,7 +169,7 @@ https://lh3.googleusercontent.com/d/{fileId}=w600
   "data": {
     "status": "alive",
     "service": "hanger-gas-api",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "server_time": "2026-12-05T14:30:00.000Z"
   },
   "server_time": "2026-12-05T14:30:00.000Z"
@@ -196,6 +196,7 @@ https://lh3.googleusercontent.com/d/{fileId}=w600
   },
   "gemini_configured": true,
   "gemini_tag_model": "gemini-2.5-flash",
+  "gemini_stylist_model": "gemini-2.5-pro",
   "server_time": "2026-12-05T14:30:00.000Z"
 }
 ```
@@ -383,4 +384,103 @@ Base64 エンコードされた画像データ（純粋な Base64 文字列ま�
   "thumb_url": "https://lh3.googleusercontent.com/d/1GeneratedThumbFileIdExample=w600"
 }
 ```
+
+### 5.13 `suggest_outfits`（天気・TPO・1着起点に基づく AI コーディネート提案）
+候補となる手持ち衣類のコンパクトな要約リスト（`items_summary`）と、当日の天気情報（Open-Meteo 取得値または手動上書き値）、TPO・気分、任意の起点アイテム（`anchor_item_id`）、補足メモを受け取り、Gemini REST API を呼び出して最大 3 件のコーディネート提案を返します。
+
+- **利用するスクリプトプロパティ**:
+  - `GEMINI_API_KEY`（必須・未設定時は `CONFIG_ERROR`）
+  - `GEMINI_STYLIST_MODEL`（任意・未設定時は `gemini-2.5-pro` を既定値として使用）
+- **`payload`**:
+```json
+{
+  "items_summary": [
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "name": "オックスフォード白シャツ",
+      "category": "tops",
+      "sub_category": "shirt",
+      "colors": "white",
+      "seasons": "spring,autumn,winter",
+      "storage_type": "hanger",
+      "material_memo": "綿100%"
+    }
+  ],
+  "weather": {
+    "location_name": "北九州",
+    "temp_max_c": 16.2,
+    "temp_min_c": 8.5,
+    "precip_prob_max": 60,
+    "weather_code": 61,
+    "weather_label": "小雨",
+    "is_manual": false
+  },
+  "tpo": "雨の日,カフェ作業",
+  "anchor_item_id": "550e8400-e29b-41d4-a716-446655440000",
+  "note": "夕方から冷える予報なので羽織りものを含めたい"
+}
+```
+  - `weather`, `anchor_item_id`, `note` は省略可能。`anchor_item_id` を指定する場合は `items_summary` 内に存在する `id` である必要があります（未存在時は `BAD_REQUEST`）。
+- **`data` レスポンス**:
+  GAS 側の純粋関数（`sanitizeOutfitSuggestions`）で Markdown コードフェンス除去・`items_summary` に存在しない架空 `item_ids` のフィルタリング・`anchor_item_id` 指定時の確実な維持を行い、最大 3 件の安全な JSON を返します。
+```json
+{
+  "suggestions": [
+    {
+      "title": "小雨の日も安心な撥水コート×白シャツのカフェ作業コーデ",
+      "item_ids": [
+        "550e8400-e29b-41d4-a716-446655440000",
+        "660e8400-e29b-41d4-a716-446655440001",
+        "770e8400-e29b-41d4-a716-446655440002"
+      ],
+      "tpo_tags": ["雨の日", "カフェ作業"],
+      "temp_range": "9〜16℃",
+      "reason": "最高16℃・降水確率60%に合わせ、起点の白シャツに撥水ステンカラーコートを重ねて体温調節しやすくまとめました。",
+      "styling_tip": "室内ではコートを脱ぎ、シャツの袖をひと折りすると軽やかな作業スタイルになります。"
+    }
+  ],
+  "model": "gemini-2.5-pro"
+}
+```
+
+### 5.14 `diagnose_purchase`（買い物相性＆重複アイテム AI 診断）
+店頭や EC サイトで購入を検討している衣類の写真（`base64_data` + `mime_type`）と現在の手持ちワードローブ要約（`items_summary`）をマルチモーダル入力として Gemini REST API で解析し、相性スコア・既存アイテムとの重複注意アラート・購入後の着回しシミュレーションを返します。
+**※診断用の画像はメモリ上でのみ一時解析され、Google Drive やスプレッドシートには一切保存されません。**
+
+- **利用するスクリプトプロパティ**:
+  - `GEMINI_API_KEY`（必須・未設定時は `CONFIG_ERROR`）
+  - `GEMINI_STYLIST_MODEL`（任意・未設定時は `gemini-2.5-pro` を既定値として使用）
+- **`payload`**:
+```json
+{
+  "base64_data": "UklGR...",
+  "mime_type": "image/webp",
+  "items_summary": [ /* WardrobeItemSummary[] */ ],
+  "note": "店頭で試着中（19,800円）。春秋の通勤にも使えるか知りたい"
+}
+```
+- **`data` レスポンス**:
+  GAS 側の純粋関数（`sanitizePurchaseDiagnosis`）で `compatibility_score` の `0`〜`100` クランプ、`verdict`（`'buy' | 'consider' | 'hold'`）の正規化、`items_summary` に存在しない架空 `item_id` 参照の除外、および部分欠損・不正 JSON への安全なフォールバックを行って返します。
+```json
+{
+  "verdict": "consider",
+  "compatibility_score": 64,
+  "duplicate_warnings": [
+    {
+      "item_id": "demo-item-02",
+      "reason": "手持ちの「ウールサージ シングルブレザー」と色味（ネイビー）・用途（きれいめ羽織り）が近く、着用シーンが重なりやすい点に注意が必要です。"
+    }
+  ],
+  "suggested_outfits": [
+    {
+      "title": "検討中アイテム × チャコールスラックスの通勤きれいめコーデ",
+      "item_ids": ["demo-item-01", "demo-item-05", "demo-item-12"],
+      "reason": "手持ちの白BDシャツとチャコールスラックスにそのまま馴染み、オン・オフ両方で着回せます。"
+    }
+  ],
+  "summary_comment": "シルエットや着回し力は高い一方、既存のネイビージャケットと役割が重なります。素材感（季節の違いや洗濯性）で明確な使い分けができる場合のみ購入をおすすめします。",
+  "model": "gemini-2.5-pro"
+}
+```
+
 

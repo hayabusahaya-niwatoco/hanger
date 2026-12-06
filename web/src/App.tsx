@@ -6,6 +6,7 @@ import { LocationFormModal } from './components/LocationFormModal.tsx';
 import { RegisterImportView } from './components/RegisterImportView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { StorageMapView } from './components/StorageMapView.tsx';
+import { StylistAdvisorView } from './components/StylistAdvisorView.tsx';
 import { getStorageTypeLabel } from './constants/wardrobe.ts';
 import {
   DEMO_STORAGE_KEYS,
@@ -16,18 +17,26 @@ import {
   readInitialDemoMode,
   resetDemoStateInStorage,
   resolveDemoAiSuggestion,
+  resolveDemoOutfitSuggestions,
+  resolveDemoPurchaseDiagnosis,
   saveDemoStateToStorage,
 } from './data/demoData.ts';
 import { useElapsedSeconds } from './hooks/useElapsedSeconds.ts';
 import type {
   AnalyzeImageData,
   BatchMoveItemsPayload,
+  DiagnosePurchaseData,
   InboxFile,
   Item,
   Location,
+  Outfit,
   StorageType,
+  SuggestOutfitsData,
+  SuggestOutfitsPayload,
   UpsertItemPayload,
   UpsertLocationPayload,
+  UpsertOutfitPayload,
+  WardrobeItemSummary,
 } from './types/models.ts';
 import { applyLocalBatchMove } from './utils/batchMove.ts';
 import { serializeCsvTokens } from './utils/closetFilter.ts';
@@ -36,7 +45,12 @@ import type {
   EncodedImageAsset,
 } from './utils/imagePipeline.ts';
 
-export type PrimaryTab = 'closet' | 'storage' | 'register' | 'settings';
+export type PrimaryTab =
+  | 'closet'
+  | 'storage'
+  | 'register'
+  | 'stylist'
+  | 'settings';
 
 const STORAGE_KEYS = {
   WEB_APP_URL: 'hanger.gasWebAppUrl',
@@ -115,16 +129,19 @@ export default function App() {
 
   const [demoData, setDemoData] = useState<{
     items: Item[];
+    outfits: Outfit[];
     locations: Location[];
   }>(() => loadDemoStateFromStorage());
 
   const [liveData, setLiveData] = useState<{
     items: Item[];
+    outfits: Outfit[];
     locations: Location[];
     loadedOnce: boolean;
     lastServerTime?: string;
   }>({
     items: [],
+    outfits: [],
     locations: [],
     loadedOnce: false,
   });
@@ -186,7 +203,7 @@ export default function App() {
     setWebAppUrl('');
     setPasscode('');
     setSavedSnapshot({ url: '', passcode: '' });
-    setLiveData({ items: [], locations: [], loadedOnce: false });
+    setLiveData({ items: [], outfits: [], locations: [], loadedOnce: false });
     setSyncError(null);
   }, []);
 
@@ -218,6 +235,7 @@ export default function App() {
         const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
         setLiveData({
           items: res.data.items,
+          outfits: res.data.outfits,
           locations: res.data.locations,
           loadedOnce: true,
           lastServerTime: res.data.server_time || res.server_time,
@@ -364,7 +382,7 @@ export default function App() {
           ? prev.items.map((i) => (i.id === nextItem.id ? nextItem : i))
           : [nextItem, ...prev.items];
 
-        saveDemoStateToStorage(nextItems, prev.locations);
+        saveDemoStateToStorage(nextItems, prev.locations, prev.outfits);
         return { ...prev, items: nextItems };
       });
 
@@ -405,7 +423,7 @@ export default function App() {
             ? { ...item, status: 'archived' as const, updated_at: nowIso }
             : item
         );
-        saveDemoStateToStorage(nextItems, prev.locations);
+        saveDemoStateToStorage(nextItems, prev.locations, prev.outfits);
         return { ...prev, items: nextItems };
       });
       const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -451,7 +469,7 @@ export default function App() {
           nowIso
         );
         movedCount = data.updated_count;
-        saveDemoStateToStorage(nextItems, prev.locations);
+        saveDemoStateToStorage(nextItems, prev.locations, prev.outfits);
         return { ...prev, items: nextItems };
       });
       const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -503,7 +521,7 @@ export default function App() {
           ? prev.locations.map((l) => (l.id === nextLoc.id ? nextLoc : l))
           : [...prev.locations, nextLoc];
 
-        saveDemoStateToStorage(prev.items, nextLocations);
+        saveDemoStateToStorage(prev.items, nextLocations, prev.outfits);
         return { ...prev, locations: nextLocations };
       });
       const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -538,7 +556,7 @@ export default function App() {
       await sleep(200);
       setDemoData((prev) => {
         const nextLocations = prev.locations.filter((l) => l.id !== locationId);
-        saveDemoStateToStorage(prev.items, nextLocations);
+        saveDemoStateToStorage(prev.items, nextLocations, prev.outfits);
         return { ...prev, locations: nextLocations };
       });
       const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -668,7 +686,139 @@ export default function App() {
     });
   };
 
+  // --- Step 3: AI Outfit Stylist, Lookbook CRUD & Purchase Diagnosis Handlers ---
+
+  const handleSaveOutfit = async (payload: UpsertOutfitPayload): Promise<Outfit> => {
+    const startedAt = performance.now();
+
+    if (demoMode) {
+      await sleep(220);
+      const nowIso = new Date().toISOString();
+      const itemIdsJson = Array.isArray(payload.item_ids_json)
+        ? JSON.stringify(payload.item_ids_json)
+        : (payload.item_ids_json ?? '[]');
+      const tpoTagsStr = Array.isArray(payload.tpo_tags)
+        ? serializeCsvTokens(payload.tpo_tags)
+        : (payload.tpo_tags ?? '');
+
+      let savedOutfit!: Outfit;
+      setDemoData((prev) => {
+        const existing = payload.id
+          ? prev.outfits.find((o) => o.id === payload.id)
+          : undefined;
+        const nextOutfit: Outfit = {
+          id: existing?.id ?? payload.id ?? generateLocalUuid(),
+          title: payload.title.trim(),
+          item_ids_json: itemIdsJson,
+          tpo_tags: tpoTagsStr,
+          temp_range: (payload.temp_range ?? '').trim(),
+          ai_comment: (payload.ai_comment ?? '').trim(),
+          created_at: existing?.created_at ?? nowIso,
+          updated_at: nowIso,
+        };
+        savedOutfit = nextOutfit;
+
+        const nextOutfits = existing
+          ? prev.outfits.map((o) => (o.id === nextOutfit.id ? nextOutfit : o))
+          : [nextOutfit, ...prev.outfits];
+
+        saveDemoStateToStorage(prev.items, prev.locations, nextOutfits);
+        return { ...prev, outfits: nextOutfits };
+      });
+
+      const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+      showToast(
+        'success',
+        `ルックブックに「${payload.title}」を保存しました（デモモード / ${elapsed}s）`
+      );
+      return savedOutfit;
+    }
+
+    const res = await getActiveClient().upsertOutfit(payload);
+    const saved = res.data.outfit;
+    setLiveData((prev) => {
+      const exists = prev.outfits.some((o) => o.id === saved.id);
+      const nextOutfits = exists
+        ? prev.outfits.map((o) => (o.id === saved.id ? saved : o))
+        : [saved, ...prev.outfits];
+      return {
+        ...prev,
+        outfits: nextOutfits,
+        lastServerTime: res.server_time,
+      };
+    });
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    showToast('success', `ルックブックに「${saved.title}」を保存しました（${elapsed}s）`);
+    return saved;
+  };
+
+  const handleDeleteOutfit = async (outfitId: string): Promise<void> => {
+    const startedAt = performance.now();
+
+    if (demoMode) {
+      await sleep(200);
+      setDemoData((prev) => {
+        const nextOutfits = prev.outfits.filter((o) => o.id !== outfitId);
+        saveDemoStateToStorage(prev.items, prev.locations, nextOutfits);
+        return { ...prev, outfits: nextOutfits };
+      });
+      const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+      showToast(
+        'info',
+        `コーディネートを削除しました（デモモード / ${elapsed}s）`
+      );
+      return;
+    }
+
+    const res = await getActiveClient().deleteOutfit({ id: outfitId });
+    setLiveData((prev) => ({
+      ...prev,
+      outfits: prev.outfits.filter((o) => o.id !== outfitId),
+      lastServerTime: res.server_time,
+    }));
+    const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+    showToast('info', `コーディネートを削除しました（${elapsed}s）`);
+  };
+
+  const handleSuggestOutfits = async (
+    payload: SuggestOutfitsPayload
+  ): Promise<SuggestOutfitsData> => {
+    if (demoMode) {
+      await sleep(420);
+      return resolveDemoOutfitSuggestions(payload);
+    }
+    const res = await getActiveClient().suggestOutfits(payload);
+    return res.data;
+  };
+
+  const handleDiagnosePurchase = async (params: {
+    base64Data: string;
+    mimeType: string;
+    itemsSummary: WardrobeItemSummary[];
+    note?: string;
+    filename?: string;
+    presetId?: string;
+  }): Promise<DiagnosePurchaseData> => {
+    if (demoMode) {
+      await sleep(460);
+      return resolveDemoPurchaseDiagnosis({
+        itemsSummary: params.itemsSummary,
+        note: params.note,
+        filename: params.filename,
+        presetId: params.presetId,
+      });
+    }
+    const res = await getActiveClient().diagnosePurchase({
+      base64_data: params.base64Data,
+      mime_type: params.mimeType,
+      items_summary: params.itemsSummary,
+      ...(params.note ? { note: params.note } : {}),
+    });
+    return res.data;
+  };
+
   const activeItems = demoMode ? demoData.items : liveData.items;
+  const activeOutfits = demoMode ? demoData.outfits : liveData.outfits;
   const activeLocations = demoMode ? demoData.locations : liveData.locations;
   const needsConnectionSetup =
     !demoMode && (!savedSnapshot.url.trim() || !savedSnapshot.passcode.trim());
@@ -693,7 +843,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* デスクトップ用ナビゲーションタブ（4タブ） */}
+          {/* デスクトップ用ナビゲーションタブ（5タブ） */}
           <nav className="desktop-nav" aria-label="メインナビゲーション">
             <button
               id="desktop-tab-closet"
@@ -727,6 +877,17 @@ export default function App() {
               aria-current={activeTab === 'register' ? 'page' : undefined}
             >
               登録・取込
+            </button>
+            <button
+              id="desktop-tab-stylist"
+              type="button"
+              className={`desktop-nav-tab ${
+                activeTab === 'stylist' ? 'is-active' : ''
+              }`}
+              onClick={() => setActiveTab('stylist')}
+              aria-current={activeTab === 'stylist' ? 'page' : undefined}
+            >
+              コーデ・診断
             </button>
             <button
               id="desktop-tab-settings"
@@ -820,7 +981,7 @@ export default function App() {
           <div className="demo-mode-inline-bar">
             <span>
               <strong>デモデータモード表示中:</strong>{' '}
-              サンプルのワードローブで検索・写真登録・AIタグ付け・inbox取り込みをお試しいただけます。
+              サンプルのワードローブで検索・写真登録・AIコーデ提案・ルックブック・買い物相性診断をお試しいただけます。
             </span>
             <button
               type="button"
@@ -931,6 +1092,25 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'stylist' && (
+          <StylistAdvisorView
+            items={activeItems}
+            outfits={activeOutfits}
+            demoMode={demoMode}
+            needsConnectionSetup={needsConnectionSetup}
+            onSuggestOutfits={handleSuggestOutfits}
+            onDiagnosePurchase={handleDiagnosePurchase}
+            onSaveOutfit={handleSaveOutfit}
+            onDeleteOutfit={handleDeleteOutfit}
+            onOpenEditItem={(item) =>
+              setItemModal({ open: true, mode: 'edit', item })
+            }
+            onEnableDemoMode={() => handleToggleDemoMode(true)}
+            onOpenSettingsTab={() => setActiveTab('settings')}
+            onOpenRegisterTab={() => setActiveTab('register')}
+          />
+        )}
+
         {activeTab === 'settings' && (
           <SettingsView
             webAppUrl={webAppUrl}
@@ -938,6 +1118,7 @@ export default function App() {
             savedSnapshot={savedSnapshot}
             demoMode={demoMode}
             demoItemCount={demoData.items.length}
+            demoOutfitCount={demoData.outfits.length}
             demoLocationCount={demoData.locations.length}
             onChangeWebAppUrl={setWebAppUrl}
             onChangePasscode={setPasscode}
@@ -957,7 +1138,7 @@ export default function App() {
         )}
       </main>
 
-      {/* モバイル用ボトムナビゲーションバー（4タブ） */}
+      {/* モバイル用ボトムナビゲーションバー（5タブ） */}
       <nav className="mobile-bottom-nav" aria-label="モバイルナビゲーション">
         <button
           id="mobile-tab-closet"
@@ -969,8 +1150,8 @@ export default function App() {
           aria-current={activeTab === 'closet' ? 'page' : undefined}
         >
           <svg
-            width="22"
-            height="22"
+            width="21"
+            height="21"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -996,8 +1177,8 @@ export default function App() {
           aria-current={activeTab === 'storage' ? 'page' : undefined}
         >
           <svg
-            width="22"
-            height="22"
+            width="21"
+            height="21"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -1024,8 +1205,8 @@ export default function App() {
           aria-current={activeTab === 'register' ? 'page' : undefined}
         >
           <svg
-            width="22"
-            height="22"
+            width="21"
+            height="21"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -1041,6 +1222,31 @@ export default function App() {
         </button>
 
         <button
+          id="mobile-tab-stylist"
+          type="button"
+          className={`mobile-nav-item ${
+            activeTab === 'stylist' ? 'is-active' : ''
+          }`}
+          onClick={() => setActiveTab('stylist')}
+          aria-current={activeTab === 'stylist' ? 'page' : undefined}
+        >
+          <svg
+            width="21"
+            height="21"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z" />
+          </svg>
+          <span>コーデ・診断</span>
+        </button>
+
+        <button
           id="mobile-tab-settings"
           type="button"
           className={`mobile-nav-item ${
@@ -1050,8 +1256,8 @@ export default function App() {
           aria-current={activeTab === 'settings' ? 'page' : undefined}
         >
           <svg
-            width="22"
-            height="22"
+            width="21"
+            height="21"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"

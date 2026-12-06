@@ -1,15 +1,17 @@
 /**
- * HANGER - Google Apps Script Web API Backend (Step 0 - Step 2)
+ * HANGER - Google Apps Script Web API Backend (Step 0 - Step 3)
  *
  * `hanger-db` スプレッドシートにコンテナバインドして使用する Web API 実装。
  * シークレット・フォルダID・モデル名はすべて PropertiesService.getScriptProperties() から取得し、
- * コード内には一切ハードコードしない（GEMINI_TAG_MODEL のみ未設定時の既定値を持つ）。
+ * コード内には一切ハードコードしない（GEMINI_TAG_MODEL / GEMINI_STYLIST_MODEL のみ未設定時の既定値を持つ）。
  */
 
-const API_VERSION = '0.2.0';
+const API_VERSION = '0.3.0';
 const LOCK_TIMEOUT_MS = 10000;
 const DEFAULT_GEMINI_TAG_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_STYLIST_MODEL = 'gemini-2.5-pro';
 const MAX_ANALYZE_IMAGE_BYTES = 18 * 1024 * 1024;
+const MAX_ITEMS_SUMMARY_COUNT = 300;
 
 const SCRIPT_PROP_KEYS = {
   API_PASSCODE: 'API_PASSCODE',
@@ -18,6 +20,7 @@ const SCRIPT_PROP_KEYS = {
   INBOX_FOLDER_ID: 'INBOX_FOLDER_ID',
   GEMINI_API_KEY: 'GEMINI_API_KEY',
   GEMINI_TAG_MODEL: 'GEMINI_TAG_MODEL',
+  GEMINI_STYLIST_MODEL: 'GEMINI_STYLIST_MODEL',
 };
 
 const SCHEMAS = {
@@ -1531,6 +1534,712 @@ function validateInboxFileMembership(parentFolderIds, inboxFolderId, photoFolder
   );
 }
 
+/**
+ * GEMINI_STYLIST_MODEL スクリプトプロパティを解決・検証する（未設定時は gemini-2.5-pro）
+ * @param {unknown} configuredModel
+ * @return {string}
+ */
+function resolveGeminiStylistModel(configuredModel) {
+  let raw = configuredModel == null ? '' : String(configuredModel).trim();
+  if (raw.indexOf('models/') === 0) {
+    raw = raw.slice('models/'.length).trim();
+  }
+  const model = raw || DEFAULT_GEMINI_STYLIST_MODEL;
+  if (!/^[a-zA-Z0-9._-]+$/.test(model)) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ GEMINI_STYLIST_MODEL の形式が不正です: ' + model
+    );
+  }
+  return model;
+}
+
+/**
+ * 1行テキストを安全に整形する内部ヘルパー
+ * @param {unknown} val
+ * @param {number} maxLen
+ * @return {string}
+ */
+function cleanAiTextField_(val, maxLen) {
+  if (typeof val !== 'string') return '';
+  return val
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+/**
+ * Gemini の出力（オブジェクトまたは Markdown コードフェンス付き文字列）から JSON を安全に抽出する内部ヘルパー
+ * @param {unknown} rawInput
+ * @return {{ parsed: Object | Array<unknown> | null, parseFailed: boolean }}
+ */
+function extractStructuredJsonFromAiOutput_(rawInput) {
+  if (rawInput && typeof rawInput === 'object') {
+    return { parsed: rawInput, parseFailed: false };
+  }
+  if (typeof rawInput !== 'string') {
+    return { parsed: null, parseFailed: true };
+  }
+
+  let text = rawInput.trim();
+  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    text = fenceMatch[1].trim();
+  }
+  if (!text) {
+    return { parsed: null, parseFailed: true };
+  }
+
+  try {
+    const direct = JSON.parse(text);
+    if (direct && typeof direct === 'object') {
+      return { parsed: direct, parseFailed: false };
+    }
+    return { parsed: null, parseFailed: true };
+  } catch (_firstErr) {
+    const firstBrace = text.indexOf('{');
+    const lastBrace = text.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        const objCandidate = JSON.parse(text.slice(firstBrace, lastBrace + 1));
+        if (objCandidate && typeof objCandidate === 'object') {
+          return { parsed: objCandidate, parseFailed: false };
+        }
+      } catch (_secondErr) {
+        // fall through to array fallback
+      }
+    }
+
+    const firstBracket = text.indexOf('[');
+    const lastBracket = text.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      try {
+        const arrCandidate = JSON.parse(text.slice(firstBracket, lastBracket + 1));
+        if (Array.isArray(arrCandidate)) {
+          return { parsed: arrCandidate, parseFailed: false };
+        }
+      } catch (_thirdErr) {
+        // ignore
+      }
+    }
+    return { parsed: null, parseFailed: true };
+  }
+}
+
+/**
+ * 候補ワードローブ要約リスト (`items_summary`) を検証・正規化する純粋関数
+ * @param {unknown} rawList
+ * @param {{ allowEmpty?: boolean }=} options
+ * @return {Array<{
+ *   id: string,
+ *   name: string,
+ *   category: string,
+ *   sub_category: string,
+ *   colors: string,
+ *   seasons: string,
+ *   storage_type: string,
+ *   material_memo: string
+ * }>}
+ */
+function sanitizeItemsSummaryList(rawList, options) {
+  const allowEmpty = Boolean(options && options.allowEmpty);
+  if (rawList === undefined || rawList === null) {
+    if (allowEmpty) return [];
+    throw createApiError('BAD_REQUEST', 'items_summary には衣類要約の配列を指定してください。');
+  }
+  if (!Array.isArray(rawList)) {
+    throw createApiError('BAD_REQUEST', 'items_summary は配列である必要があります。');
+  }
+
+  const normalized = [];
+  const seenIds = {};
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const id = item.id != null ? String(item.id).trim() : '';
+    if (!id || seenIds[id]) continue;
+    seenIds[id] = true;
+
+    const name = cleanAiTextField_(item.name != null ? String(item.name) : '', 100) || '衣類アイテム';
+    const category = cleanAiTextField_(item.category != null ? String(item.category) : '', 40);
+    const subCategory = cleanAiTextField_(
+      item.sub_category != null ? String(item.sub_category) : '',
+      40
+    );
+    const colors = normalizeCsvField(item.colors, '').slice(0, 80);
+    const seasons = normalizeCsvField(item.seasons, '').slice(0, 60);
+    const storageType = cleanAiTextField_(
+      item.storage_type != null ? String(item.storage_type) : '',
+      30
+    );
+    const materialMemo = cleanAiTextField_(
+      item.material_memo != null ? String(item.material_memo) : '',
+      140
+    );
+
+    normalized.push({
+      id: id,
+      name: name,
+      category: category,
+      sub_category: subCategory,
+      colors: colors,
+      seasons: seasons,
+      storage_type: storageType,
+      material_memo: materialMemo,
+    });
+
+    if (normalized.length >= MAX_ITEMS_SUMMARY_COUNT) break;
+  }
+
+  if (!allowEmpty && normalized.length === 0) {
+    throw createApiError(
+      'BAD_REQUEST',
+      'items_summary に有効なアイテム（id 付き）が1件も含まれていません。'
+    );
+  }
+
+  return normalized;
+}
+
+/**
+ * suggest_outfits ペイロードを検証・正規化する純粋関数
+ * @param {unknown} payload
+ * @return {{
+ *   items_summary: Array<Object>,
+ *   weather: Object | null,
+ *   tpo: string,
+ *   anchor_item_id: string,
+ *   note: string
+ * }}
+ */
+function parseSuggestOutfitsPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw createApiError('BAD_REQUEST', 'suggest_outfits の payload が不正です。');
+  }
+
+  const itemsSummary = sanitizeItemsSummaryList(payload.items_summary, { allowEmpty: false });
+
+  let weather = null;
+  if (payload.weather !== undefined && payload.weather !== null) {
+    if (typeof payload.weather !== 'object' || Array.isArray(payload.weather)) {
+      throw createApiError('BAD_REQUEST', 'weather は JSON オブジェクトで指定してください。');
+    }
+    const w = payload.weather;
+    const toFiniteOrNull = (v) => {
+      if (v === undefined || v === null || v === '') return null;
+      const num = Number(v);
+      return Number.isFinite(num) ? Math.round(num * 10) / 10 : null;
+    };
+    weather = {
+      location_name: cleanAiTextField_(w.location_name, 60),
+      date: cleanAiTextField_(w.date, 20),
+      temp_max_c: toFiniteOrNull(w.temp_max_c),
+      temp_min_c: toFiniteOrNull(w.temp_min_c),
+      precip_prob_max: toFiniteOrNull(w.precip_prob_max),
+      weather_code: toFiniteOrNull(w.weather_code),
+      weather_label: cleanAiTextField_(w.weather_label, 40),
+      is_manual: Boolean(w.is_manual),
+    };
+  }
+
+  const tpo = normalizeCsvField(payload.tpo, '').slice(0, 120);
+  const anchorItemId = payload.anchor_item_id != null
+    ? String(payload.anchor_item_id).trim()
+    : '';
+
+  if (anchorItemId) {
+    let foundAnchor = false;
+    for (let i = 0; i < itemsSummary.length; i += 1) {
+      if (itemsSummary[i].id === anchorItemId) {
+        foundAnchor = true;
+        break;
+      }
+    }
+    if (!foundAnchor) {
+      throw createApiError(
+        'BAD_REQUEST',
+        '指定された起点アイテム (anchor_item_id) が items_summary 内に存在しません: ' + anchorItemId
+      );
+    }
+  }
+
+  const note = payload.note != null
+    ? cleanAiTextField_(String(payload.note), 400)
+    : '';
+
+  return {
+    items_summary: itemsSummary,
+    weather: weather,
+    tpo: tpo,
+    anchor_item_id: anchorItemId,
+    note: note,
+  };
+}
+
+/**
+ * suggest_outfits 用の Gemini プロンプトを構築する純粋関数
+ * @param {Object} parsedPayload
+ * @return {string}
+ */
+function buildGeminiOutfitPrompt(parsedPayload) {
+  const weather = parsedPayload.weather;
+  let weatherDesc = '未指定（季節とTPOに合わせて提案してください）';
+  if (weather) {
+    const parts = [];
+    if (weather.location_name) parts.push('地域: ' + weather.location_name);
+    if (weather.weather_label) parts.push('天気: ' + weather.weather_label);
+    if (weather.temp_max_c !== null || weather.temp_min_c !== null) {
+      parts.push(
+        '気温: 最高' +
+          (weather.temp_max_c !== null ? weather.temp_max_c + '℃' : '--') +
+          ' / 最低' +
+          (weather.temp_min_c !== null ? weather.temp_min_c + '℃' : '--')
+      );
+    }
+    if (weather.precip_prob_max !== null) {
+      parts.push('最大降水確率: ' + weather.precip_prob_max + '%');
+    }
+    if (parts.length > 0) {
+      weatherDesc = parts.join(' / ');
+    }
+  }
+
+  const anchorLine = parsedPayload.anchor_item_id
+    ? '必須起点アイテムID (anchor_item_id): "' +
+      parsedPayload.anchor_item_id +
+      '" ※すべての提案の item_ids に必ずこの ID を含めて着回しを提案してください。'
+    : '起点アイテム指定: なし（候補全体からバランス良く組み合わせてください）';
+
+  return [
+    'あなたは個人向けワードローブ管理アプリ「HANGER」の専属AIパーソナルスタイリストです。',
+    '以下の候補ワードローブ一覧（items_summary）の中にある実在のアイテムIDのみを使い、今日の天気・TPO・気分に最適なコーディネートを最大3パターン提案してください。',
+    'Markdown のコードフェンスや前後の説明文は一切含めず、厳密な JSON オブジェクトのみを出力してください。',
+    '',
+    '【重要な制約】',
+    '1. item_ids には必ず items_summary 内に存在する "id" 文字列のみを指定してください（架空のIDや名前を入れないこと）。',
+    '2. 1つのコーディネートは原則としてトップス＋ボトムス（またはワンピース）を軸に、気温・雨天に応じてアウター・シューズ・バッグ・小物を組み合わせてください。',
+    '3. ' + anchorLine,
+    '',
+    '【今日の条件】',
+    '- 天気情報: ' + weatherDesc,
+    '- TPO・気分: ' + (parsedPayload.tpo || '日常・おまかせ'),
+    '- 補足メモ: ' + (parsedPayload.note || 'なし'),
+    '',
+    '【候補ワードローブ (items_summary)】',
+    JSON.stringify(parsedPayload.items_summary),
+    '',
+    '【出力 JSON スキーマ】',
+    '{',
+    '  "suggestions": [',
+    '    {',
+    '      "title": "日本語の魅力的でわかりやすいコーデ名（例: 雨の日も快適な撥水コート×知的カフェ作業スタイル）",',
+    '      "item_ids": ["実在するアイテムID1", "実在するアイテムID2"],',
+    '      "tpo_tags": ["雨の日", "カフェ作業"],',
+    '      "temp_range": "想定気温帯（例: 10〜16℃）",',
+    '      "reason": "この組み合わせを選んだ理由（気温・降水確率・配色・素材感の観点から日本語で簡潔に）",',
+    '      "styling_tip": "袖まくり・タックイン・小物使いなど着こなしのワンポイントアドバイス（日本語1文）"',
+    '    }',
+    '  ]',
+    '}',
+  ].join('\n');
+}
+
+/**
+ * suggest_outfits の Gemini 出力をサニタイズ・検証する純粋関数。
+ * - Markdown コードフェンス除去
+ * - items_summary に存在しない架空 item_id の除外＆重複排除
+ * - anchor_item_id が指定されている場合は全提案で確実に維持
+ * - 最大3件に制限
+ * @param {unknown} rawInput
+ * @param {Array<Object>} itemsSummary
+ * @param {string=} anchorItemId
+ * @return {{
+ *   suggestions: Array<{
+ *     title: string,
+ *     item_ids: Array<string>,
+ *     tpo_tags: Array<string>,
+ *     temp_range: string,
+ *     reason: string,
+ *     styling_tip: string
+ *   }>
+ * }}
+ */
+function sanitizeOutfitSuggestions(rawInput, itemsSummary, anchorItemId) {
+  const validIdSet = {};
+  const summaryArr = Array.isArray(itemsSummary) ? itemsSummary : [];
+  for (let i = 0; i < summaryArr.length; i += 1) {
+    const entry = summaryArr[i];
+    if (entry && entry.id != null) {
+      const cleanId = String(entry.id).trim();
+      if (cleanId) validIdSet[cleanId] = true;
+    }
+  }
+
+  const cleanAnchor = anchorItemId != null ? String(anchorItemId).trim() : '';
+  const validAnchorId = cleanAnchor && validIdSet[cleanAnchor] ? cleanAnchor : '';
+
+  const extracted = extractStructuredJsonFromAiOutput_(rawInput);
+  let rawList = [];
+  if (Array.isArray(extracted.parsed)) {
+    rawList = extracted.parsed;
+  } else if (extracted.parsed && typeof extracted.parsed === 'object') {
+    if (Array.isArray(extracted.parsed.suggestions)) {
+      rawList = extracted.parsed.suggestions;
+    } else if (Array.isArray(extracted.parsed.outfits)) {
+      rawList = extracted.parsed.outfits;
+    }
+  }
+
+  const suggestions = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+
+    const rawIds = Array.isArray(item.item_ids)
+      ? item.item_ids
+      : splitRawTagTokens_(item.item_ids);
+    const validIds = [];
+    const seenIds = {};
+
+    for (let j = 0; j < rawIds.length; j += 1) {
+      if (rawIds[j] == null) continue;
+      const candidateId = String(rawIds[j]).trim();
+      if (candidateId && validIdSet[candidateId] && !seenIds[candidateId]) {
+        seenIds[candidateId] = true;
+        validIds.push(candidateId);
+      }
+    }
+
+    // 架空IDのみで構成されていた提案は除外する
+    if (validIds.length === 0) continue;
+
+    // 1着起点 (anchor_item_id) が有効な場合、先頭に確実に含める（重複なし）
+    let finalIds = validIds;
+    if (validAnchorId) {
+      const restIds = validIds.filter((id) => id !== validAnchorId);
+      finalIds = [validAnchorId].concat(restIds);
+    }
+
+    const rawTags = splitRawTagTokens_(item.tpo_tags);
+    const tpoTags = [];
+    const seenTags = {};
+    for (let t = 0; t < rawTags.length; t += 1) {
+      const tag = cleanAiTextField_(rawTags[t], 24);
+      if (tag && !seenTags[tag]) {
+        seenTags[tag] = true;
+        tpoTags.push(tag);
+        if (tpoTags.length >= 6) break;
+      }
+    }
+
+    const title =
+      cleanAiTextField_(item.title, 80) ||
+      'おすすめコーディネート案 ' + (suggestions.length + 1);
+    const tempRange = cleanAiTextField_(item.temp_range, 40);
+    const reason = cleanAiTextField_(item.reason, 400);
+    const stylingTip = cleanAiTextField_(item.styling_tip, 300);
+
+    suggestions.push({
+      title: title,
+      item_ids: finalIds,
+      tpo_tags: tpoTags,
+      temp_range: tempRange,
+      reason: reason,
+      styling_tip: stylingTip,
+    });
+
+    if (suggestions.length >= 3) break;
+  }
+
+  return {
+    suggestions: suggestions,
+  };
+}
+
+/**
+ * diagnose_purchase ペイロードを検証・正規化する純粋関数（画像はメモリ上のみ・Drive保存なし）
+ * @param {unknown} payload
+ * @return {{
+ *   mime_type: string,
+ *   clean_base64: string,
+ *   items_summary: Array<Object>,
+ *   note: string
+ * }}
+ */
+function parseDiagnosePurchasePayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw createApiError('BAD_REQUEST', 'diagnose_purchase の payload が不正です。');
+  }
+
+  const rawBase64 = payload.base64_data != null ? String(payload.base64_data).trim() : '';
+  if (!rawBase64) {
+    throw createApiError('BAD_REQUEST', 'diagnose_purchase には base64_data が必須です。');
+  }
+
+  let inferredMime = '';
+  let cleanBase64 = rawBase64;
+  const dataUriMatch = rawBase64.match(/^data:([^;]+);base64,([\s\S]+)$/);
+  if (dataUriMatch) {
+    inferredMime = String(dataUriMatch[1] || '').trim().toLowerCase();
+    cleanBase64 = String(dataUriMatch[2] || '').trim();
+  }
+  cleanBase64 = cleanBase64.replace(/\s+/g, '');
+  if (!cleanBase64) {
+    throw createApiError('BAD_REQUEST', 'base64_data の中身が空です。');
+  }
+
+  const explicitMime = payload.mime_type != null
+    ? String(payload.mime_type).trim().toLowerCase()
+    : '';
+  const mimeType = explicitMime || inferredMime;
+  if (!mimeType || mimeType.indexOf('image/') !== 0) {
+    throw createApiError(
+      'BAD_REQUEST',
+      'diagnose_purchase には image/* 形式の mime_type を指定してください。'
+    );
+  }
+
+  const itemsSummary = sanitizeItemsSummaryList(payload.items_summary, { allowEmpty: true });
+  const note = payload.note != null ? cleanAiTextField_(String(payload.note), 400) : '';
+
+  return {
+    mime_type: mimeType,
+    clean_base64: cleanBase64,
+    items_summary: itemsSummary,
+    note: note,
+  };
+}
+
+/**
+ * diagnose_purchase 用の Gemini プロンプトを構築する純粋関数
+ * @param {Object} parsedPayload
+ * @return {string}
+ */
+function buildGeminiPurchasePrompt(parsedPayload) {
+  return [
+    'あなたは個人向けワードローブ管理アプリ「HANGER」の買い物アドバイザー兼スタイリストです。',
+    '添付された「購入検討中の衣類・ファッションアイテムの写真」を観察し、ユーザーの現在の手持ちワードローブ（items_summary）と照らし合わせて、相性スコア・重複リスク・購入後の着回しシミュレーションを診断してください。',
+    'Markdown のコードフェンスや前後の説明文は一切含めず、厳密な JSON オブジェクトのみを出力してください。',
+    '',
+    '【重要な制約】',
+    '1. duplicate_warnings の item_id および suggested_outfits の item_ids には、必ず items_summary 内に実在する "id" のみを指定してください（購入検討中アイテム自身にはIDがないため item_ids に含めず、組み合わせる手持ちアイテムのIDのみを列挙してください）。',
+    '2. compatibility_score は 0〜100 の整数で採点してください（着回し力が高く重複が少ないほど高得点、用途・色・シルエットが丸被りしている場合は減点）。',
+    '3. verdict は "buy"（買い推奨・好相性）、"consider"（慎重に検討）、"hold"（見送り推奨・重複または着回し難）のいずれか1つにしてください。',
+    '',
+    '【ユーザーの補足メモ】',
+    parsedPayload.note || '特になし',
+    '',
+    '【現在の手持ちワードローブ (items_summary)】',
+    JSON.stringify(parsedPayload.items_summary),
+    '',
+    '【出力 JSON スキーマ】',
+    '{',
+    '  "verdict": "buy | consider | hold",',
+    '  "compatibility_score": 82,',
+    '  "duplicate_warnings": [',
+    '    {',
+    '      "item_id": "類似している手持ちアイテムの実在ID",',
+    '      "reason": "色・カテゴリ・素材・着用シーンがどう重なるかの具体的な日本語説明"',
+    '    }',
+    '  ],',
+    '  "suggested_outfits": [',
+    '    {',
+    '      "title": "購入検討アイテム＋手持ち服の着回しコーデ名（最大3件）",',
+    '      "item_ids": ["組み合わせる手持ちアイテムの実在ID1", "実在ID2"],',
+    '      "reason": "この手持ちアイテムと合わせるとどう映えるかの日本語解説"',
+    '    }',
+    '  ],',
+    '  "summary_comment": "総合アドバイス（買うべきか・どんな条件なら買いか・手持ちとのバランス総評を日本語2〜3文で）"',
+    '}',
+  ].join('\n');
+}
+
+/**
+ * 相性スコアを 0〜100 の整数へ安全にクランプする内部ヘルパー
+ * @param {unknown} rawScore
+ * @param {number} fallbackScore
+ * @return {number}
+ */
+function clampCompatibilityScore_(rawScore, fallbackScore) {
+  let num = NaN;
+  if (typeof rawScore === 'number') {
+    num = rawScore;
+  } else if (typeof rawScore === 'string' && rawScore.trim() !== '') {
+    const cleaned = rawScore.trim().replace(/[^0-9.+-]/g, '');
+    if (cleaned) {
+      num = Number(cleaned);
+    }
+  }
+  if (!Number.isFinite(num)) {
+    return fallbackScore;
+  }
+  return Math.min(100, Math.max(0, Math.round(num)));
+}
+
+/**
+ * verdict 文字列を 'buy' | 'consider' | 'hold' へ正規化する内部ヘルパー
+ * @param {unknown} rawVerdict
+ * @param {number} score
+ * @param {number} duplicateCount
+ * @return {'buy' | 'consider' | 'hold'}
+ */
+function normalizePurchaseVerdict_(rawVerdict, score, duplicateCount) {
+  const token = typeof rawVerdict === 'string' ? rawVerdict.trim().toLowerCase() : '';
+  const map = {
+    buy: 'buy',
+    recommend: 'buy',
+    recommended: 'buy',
+    good: 'buy',
+    great: 'buy',
+    '買い': 'buy',
+    'おすすめ': 'buy',
+    '買い推奨': 'buy',
+    consider: 'consider',
+    caution: 'consider',
+    neutral: 'consider',
+    review: 'consider',
+    '検討': 'consider',
+    '要検討': 'consider',
+    '慎重に検討': 'consider',
+    hold: 'hold',
+    skip: 'hold',
+    pass: 'hold',
+    avoid: 'hold',
+    duplicate: 'hold',
+    '見送り': 'hold',
+    '見送り推奨': 'hold',
+  };
+  if (map[token]) {
+    return map[token];
+  }
+  if (score >= 75 && duplicateCount === 0) {
+    return 'buy';
+  }
+  if (score < 45) {
+    return 'hold';
+  }
+  return 'consider';
+}
+
+/**
+ * diagnose_purchase の Gemini 出力をサニタイズ・検証する純粋関数。
+ * - compatibility_score を 0〜100 にクランプ
+ * - duplicate_warnings / suggested_outfits 内の架空 item_id を除去
+ * - 部分欠損や JSON 破損時も例外を投げずに安全な診断結果を返す
+ * @param {unknown} rawInput
+ * @param {Array<Object>} itemsSummary
+ * @return {{
+ *   verdict: 'buy' | 'consider' | 'hold',
+ *   compatibility_score: number,
+ *   duplicate_warnings: Array<{ item_id: string, reason: string }>,
+ *   suggested_outfits: Array<{ title: string, item_ids: Array<string>, reason: string }>,
+ *   summary_comment: string
+ * }}
+ */
+function sanitizePurchaseDiagnosis(rawInput, itemsSummary) {
+  const validIdSet = {};
+  const summaryArr = Array.isArray(itemsSummary) ? itemsSummary : [];
+  for (let i = 0; i < summaryArr.length; i += 1) {
+    const entry = summaryArr[i];
+    if (entry && entry.id != null) {
+      const cleanId = String(entry.id).trim();
+      if (cleanId) validIdSet[cleanId] = true;
+    }
+  }
+
+  const extracted = extractStructuredJsonFromAiOutput_(rawInput);
+  const src =
+    extracted.parsed && !Array.isArray(extracted.parsed) ? extracted.parsed : {};
+
+  const score = clampCompatibilityScore_(src.compatibility_score, 50);
+
+  const duplicateWarnings = [];
+  const seenDupIds = {};
+  const rawDups = Array.isArray(src.duplicate_warnings) ? src.duplicate_warnings : [];
+  for (let i = 0; i < rawDups.length; i += 1) {
+    const dup = rawDups[i];
+    if (!dup || typeof dup !== 'object' || Array.isArray(dup)) continue;
+    const itemId = dup.item_id != null ? String(dup.item_id).trim() : '';
+    if (!itemId || !validIdSet[itemId] || seenDupIds[itemId]) continue;
+    seenDupIds[itemId] = true;
+
+    const reason =
+      cleanAiTextField_(dup.reason, 300) ||
+      '色味やカテゴリの用途が近く、着用機会が重なる可能性があります。';
+    duplicateWarnings.push({
+      item_id: itemId,
+      reason: reason,
+    });
+    if (duplicateWarnings.length >= 5) break;
+  }
+
+  const suggestedOutfits = [];
+  const rawOutfits = Array.isArray(src.suggested_outfits) ? src.suggested_outfits : [];
+  for (let i = 0; i < rawOutfits.length; i += 1) {
+    const outfit = rawOutfits[i];
+    if (!outfit || typeof outfit !== 'object' || Array.isArray(outfit)) continue;
+
+    const rawIds = Array.isArray(outfit.item_ids)
+      ? outfit.item_ids
+      : splitRawTagTokens_(outfit.item_ids);
+    const validIds = [];
+    const seenIds = {};
+    for (let j = 0; j < rawIds.length; j += 1) {
+      if (rawIds[j] == null) continue;
+      const cid = String(rawIds[j]).trim();
+      if (cid && validIdSet[cid] && !seenIds[cid]) {
+        seenIds[cid] = true;
+        validIds.push(cid);
+      }
+    }
+    if (validIds.length === 0) continue;
+
+    const title =
+      cleanAiTextField_(outfit.title, 80) ||
+      '着回しシミュレーション案 ' + (suggestedOutfits.length + 1);
+    const reason = cleanAiTextField_(outfit.reason, 350);
+
+    suggestedOutfits.push({
+      title: title,
+      item_ids: validIds,
+      reason: reason,
+    });
+    if (suggestedOutfits.length >= 3) break;
+  }
+
+  const verdict = normalizePurchaseVerdict_(
+    src.verdict,
+    score,
+    duplicateWarnings.length
+  );
+
+  let summaryComment = cleanAiTextField_(src.summary_comment, 600);
+  if (!summaryComment) {
+    if (extracted.parseFailed) {
+      summaryComment =
+        'AI応答のJSON解析が不完全だったため参考値を表示しています。必要に応じて補足メモを添えて再診断してください。';
+    } else if (verdict === 'buy') {
+      summaryComment =
+        '手持ちアイテムとの重複が少なく、既存のワードローブと幅広く着回せる好相性アイテムです。';
+    } else if (verdict === 'hold') {
+      summaryComment =
+        '手持ちに用途の近いアイテムがあるか、着回しパターンが限られるため慎重な見極めをおすすめします。';
+    } else {
+      summaryComment =
+        '手持ちとの組み合わせ候補と類似アイテムの有無を見比べながら、着用頻度を検討してみてください。';
+    }
+  }
+
+  return {
+    verdict: verdict,
+    compatibility_score: score,
+    duplicate_warnings: duplicateWarnings,
+    suggested_outfits: suggestedOutfits,
+    summary_comment: summaryComment,
+  };
+}
+
 // ============================================================================
 // Google Apps Script Runtime Layer (SpreadsheetApp / DriveApp / LockService)
 // ============================================================================
@@ -1548,6 +2257,9 @@ function getAppConfig_() {
     inboxFolderId: (props[SCRIPT_PROP_KEYS.INBOX_FOLDER_ID] || '').trim(),
     geminiApiKey: (props[SCRIPT_PROP_KEYS.GEMINI_API_KEY] || '').trim(),
     geminiTagModel: resolveGeminiTagModel(props[SCRIPT_PROP_KEYS.GEMINI_TAG_MODEL]),
+    geminiStylistModel: resolveGeminiStylistModel(
+      props[SCRIPT_PROP_KEYS.GEMINI_STYLIST_MODEL]
+    ),
   };
 }
 
@@ -1774,6 +2486,7 @@ function handlePing_(config, serverTime) {
     folders_configured: foldersConfigured,
     gemini_configured: Boolean(config.geminiApiKey),
     gemini_tag_model: config.geminiTagModel,
+    gemini_stylist_model: config.geminiStylistModel,
     server_time: serverTime,
   };
 }
@@ -2279,6 +2992,161 @@ function handleImportInboxFile_(config, payload) {
   };
 }
 
+/**
+ * Gemini REST API (generateContent) への共通呼び出しヘルパー
+ * @param {string} apiKey
+ * @param {string} model
+ * @param {Array<Object>} parts
+ * @param {number} temperature
+ * @return {string}
+ */
+function invokeGeminiGenerateContent_(apiKey, model, parts, temperature) {
+  const endpoint =
+    'https://generativelanguage.googleapis.com/v1beta/models/' +
+    encodeURIComponent(model) +
+    ':generateContent';
+
+  const requestBody = {
+    contents: [
+      {
+        role: 'user',
+        parts: parts,
+      },
+    ],
+    generationConfig: {
+      temperature: typeof temperature === 'number' ? temperature : 0.3,
+      responseMimeType: 'application/json',
+    },
+  };
+
+  let httpResponse;
+  try {
+    httpResponse = UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: {
+        'x-goog-api-key': apiKey,
+      },
+      payload: JSON.stringify(requestBody),
+      muteHttpExceptions: true,
+    });
+  } catch (netErr) {
+    throw createApiError(
+      'AI_ERROR',
+      'Gemini API への通信に失敗しました: ' +
+        (netErr && netErr.message ? netErr.message : String(netErr))
+    );
+  }
+
+  const statusCode = httpResponse.getResponseCode();
+  const responseBodyText = httpResponse.getContentText();
+
+  if (statusCode < 200 || statusCode >= 300) {
+    let apiErrDetail = '';
+    try {
+      const errObj = JSON.parse(responseBodyText);
+      if (errObj && errObj.error && errObj.error.message) {
+        apiErrDetail = String(errObj.error.message);
+      }
+    } catch (_ignore) {
+      apiErrDetail = String(responseBodyText || '').slice(0, 180);
+    }
+    throw createApiError(
+      'AI_ERROR',
+      'Gemini API 呼び出しに失敗しました (HTTP ' +
+        statusCode +
+        ', model: ' +
+        model +
+        ')' +
+        (apiErrDetail ? ': ' + apiErrDetail : '')
+    );
+  }
+
+  let parsedApiResponse;
+  try {
+    parsedApiResponse = JSON.parse(responseBodyText);
+  } catch (_err) {
+    throw createApiError('AI_ERROR', 'Gemini API からの応答を JSON として解析できませんでした。');
+  }
+
+  return extractGeminiResponseText(parsedApiResponse);
+}
+
+/**
+ * Step 3: 天気・TPO・1着起点に基づく AI コーディネート提案
+ */
+function handleSuggestOutfits_(config, payload) {
+  if (!config.geminiApiKey) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ GEMINI_API_KEY が設定されていません。'
+    );
+  }
+
+  const parsed = parseSuggestOutfitsPayload(payload);
+  const model = config.geminiStylistModel || DEFAULT_GEMINI_STYLIST_MODEL;
+  const candidateText = invokeGeminiGenerateContent_(
+    config.geminiApiKey,
+    model,
+    [{ text: buildGeminiOutfitPrompt(parsed) }],
+    0.35
+  );
+
+  const sanitized = sanitizeOutfitSuggestions(
+    candidateText,
+    parsed.items_summary,
+    parsed.anchor_item_id
+  );
+
+  return {
+    suggestions: sanitized.suggestions,
+    model: model,
+  };
+}
+
+/**
+ * Step 3: 購入検討アイテムの手持ち相性＆重複リスク AI 診断（メモリ内一時解析のみ・Drive保存なし）
+ */
+function handleDiagnosePurchase_(config, payload) {
+  if (!config.geminiApiKey) {
+    throw createApiError(
+      'CONFIG_ERROR',
+      'スクリプトプロパティ GEMINI_API_KEY が設定されていません。'
+    );
+  }
+
+  const parsed = parseDiagnosePurchasePayload(payload);
+  const estimatedBytes = Math.floor((parsed.clean_base64.length * 3) / 4);
+  if (estimatedBytes > MAX_ANALYZE_IMAGE_BYTES) {
+    throw createApiError(
+      'BAD_REQUEST',
+      '診断対象の画像データサイズが大きすぎます（上限 18MB）。'
+    );
+  }
+
+  const model = config.geminiStylistModel || DEFAULT_GEMINI_STYLIST_MODEL;
+  const candidateText = invokeGeminiGenerateContent_(
+    config.geminiApiKey,
+    model,
+    [
+      { text: buildGeminiPurchasePrompt(parsed) },
+      {
+        inline_data: {
+          mime_type: parsed.mime_type,
+          data: parsed.clean_base64,
+        },
+      },
+    ],
+    0.25
+  );
+
+  const sanitized = sanitizePurchaseDiagnosis(candidateText, parsed.items_summary);
+
+  return Object.assign({}, sanitized, {
+    model: model,
+  });
+}
+
 // ============================================================================
 // HTTP Entry Points (doGet / doPost)
 // ============================================================================
@@ -2376,6 +3244,14 @@ function doPost(e) {
         data = withScriptLock_(() => handleImportInboxFile_(config, req.payload));
         break;
 
+      case 'suggest_outfits':
+        data = handleSuggestOutfits_(config, req.payload);
+        break;
+
+      case 'diagnose_purchase':
+        data = handleDiagnosePurchase_(config, req.payload);
+        break;
+
       default:
         throw createApiError('BAD_REQUEST', '未対応の action です: ' + req.action);
     }
@@ -2395,6 +3271,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     API_VERSION,
     DEFAULT_GEMINI_TAG_MODEL,
+    DEFAULT_GEMINI_STYLIST_MODEL,
     SCHEMAS,
     VALID_STORAGE_TYPES,
     VALID_ITEM_STATUSES,
@@ -2418,6 +3295,7 @@ if (typeof module !== 'undefined' && module.exports) {
     prepareUpsertOutfit,
     parseUploadImagePayload,
     resolveGeminiTagModel,
+    resolveGeminiStylistModel,
     parseAnalyzeImagePayload,
     buildGeminiTaggingPrompt,
     extractGeminiResponseText,
@@ -2425,5 +3303,12 @@ if (typeof module !== 'undefined' && module.exports) {
     formatInboxFiles,
     parseImportInboxPayload,
     validateInboxFileMembership,
+    sanitizeItemsSummaryList,
+    parseSuggestOutfitsPayload,
+    buildGeminiOutfitPrompt,
+    sanitizeOutfitSuggestions,
+    parseDiagnosePurchasePayload,
+    buildGeminiPurchasePrompt,
+    sanitizePurchaseDiagnosis,
   };
 }
