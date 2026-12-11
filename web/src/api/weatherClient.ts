@@ -38,10 +38,28 @@ export const DEFAULT_WEATHER_LOCATION: WeatherLocationPref = {
 export const WEATHER_CITY_PRESETS: readonly WeatherLocationPref[] = [
   DEFAULT_WEATHER_LOCATION,
   {
+    id: 'naha',
+    name: '沖縄（那覇）',
+    latitude: 26.2124,
+    longitude: 127.6809,
+  },
+  {
     id: 'fukuoka',
     name: '福岡',
     latitude: 33.5902,
     longitude: 130.4017,
+  },
+  {
+    id: 'okayama',
+    name: '岡山',
+    latitude: 34.6551,
+    longitude: 133.9195,
+  },
+  {
+    id: 'matsue',
+    name: '松江',
+    latitude: 35.4681,
+    longitude: 133.0484,
   },
   {
     id: 'osaka',

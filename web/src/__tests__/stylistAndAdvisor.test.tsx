@@ -110,8 +110,11 @@ describe('Step 3 AI Outfit Stylist, Lookbook CRUD & Purchase Compatibility Advis
     expect(html).toContain('ルックブック');
     expect(html).toContain('買い物相性診断');
 
-    // Weather banner (Kitakyushu default + refresh + manual toggle)
+    // Weather banner (Kitakyushu default + city presets + refresh + manual toggle)
     expect(html).toContain('北九州');
+    expect(html).toContain('沖縄（那覇）');
+    expect(html).toContain('岡山');
+    expect(html).toContain('松江');
     expect(html).toContain('id="weather-refresh-btn"');
     expect(html).toContain('id="weather-manual-toggle"');
 

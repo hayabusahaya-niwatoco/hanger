@@ -67,6 +67,38 @@ describe('web/src/api/weatherClient.ts', () => {
     });
   });
 
+  it('includes existing presets and Naha, Okayama, Matsue with valid coordinates and unique IDs', () => {
+    expect(WEATHER_CITY_PRESETS[0]).toEqual(DEFAULT_WEATHER_LOCATION);
+
+    const ids = WEATHER_CITY_PRESETS.map((c) => c.id);
+    expect(new Set(ids).size).toBe(WEATHER_CITY_PRESETS.length);
+
+    for (const preset of WEATHER_CITY_PRESETS) {
+      expect(preset.name.trim().length).toBeGreaterThan(0);
+      expect(Number.isFinite(preset.latitude)).toBe(true);
+      expect(preset.latitude).toBeGreaterThanOrEqual(-90);
+      expect(preset.latitude).toBeLessThanOrEqual(90);
+      expect(Number.isFinite(preset.longitude)).toBe(true);
+      expect(preset.longitude).toBeGreaterThanOrEqual(-180);
+      expect(preset.longitude).toBeLessThanOrEqual(180);
+    }
+
+    expect(WEATHER_CITY_PRESETS).toEqual(
+      expect.arrayContaining([
+        { id: 'kitakyushu', name: '北九州', latitude: 33.8834, longitude: 130.8751 },
+        { id: 'fukuoka', name: '福岡', latitude: 33.5902, longitude: 130.4017 },
+        { id: 'osaka', name: '大阪', latitude: 34.6937, longitude: 135.5023 },
+        { id: 'nagoya', name: '名古屋', latitude: 35.1815, longitude: 136.9066 },
+        { id: 'tokyo', name: '東京', latitude: 35.6762, longitude: 139.6503 },
+        { id: 'sendai', name: '仙台', latitude: 38.2682, longitude: 140.8694 },
+        { id: 'sapporo', name: '札幌', latitude: 43.0618, longitude: 141.3545 },
+        { id: 'naha', name: '沖縄（那覇）', latitude: 26.2124, longitude: 127.6809 },
+        { id: 'okayama', name: '岡山', latitude: 34.6551, longitude: 133.9195 },
+        { id: 'matsue', name: '松江', latitude: 35.4681, longitude: 133.0484 },
+      ])
+    );
+  });
+
   it('maps WMO weather codes to clean Japanese labels and categories', () => {
     expect(mapWmoWeatherCode(0)).toEqual({
       code: 0,
